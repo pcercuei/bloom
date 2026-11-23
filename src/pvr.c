@@ -2164,11 +2164,6 @@ static void process_poly(struct poly *poly, bool scissor)
 	uint8_t codebook;
 	pvr_list_t list;
 
-	/* If the clip area matches the screen area, we don't need to clip */
-	noclip = !poly_should_clip(poly);
-	if (noclip)
-		poly->flags |= POLY_NOCLIP;
-
 	if (poly->flags & POLY_TEXTURED) {
 		if (scissor && unlikely(poly->bpp != TEXTURE_4BPP)) {
 			umin = poly_get_umin(poly);
@@ -2208,6 +2203,11 @@ static void process_poly(struct poly *poly, bool scissor)
 				poly->tex = (pvr_ptr_t)&page->vq->codebook8[codebook];
 		}
 	}
+
+	/* If the clip area matches the screen area, we don't need to clip */
+	noclip = !poly_should_clip(poly);
+	if (noclip)
+		poly->flags |= POLY_NOCLIP;
 
 	if (likely(!(poly->flags & POLY_IGN_MASK))) {
 		set_mask = pvr.set_mask;
