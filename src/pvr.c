@@ -2142,6 +2142,9 @@ static inline bool poly_should_clip(const struct poly *poly)
 	unsigned int i;
 
 	if (WITH_CLIPPING && pvr.clip_test) {
+		if (poly->flags & POLY_NOCLIP)
+			return false;
+
 		for (i = 0; i < poly_get_vertex_count(poly); i++) {
 			if (poly->coords[i].x < pvr.draw_x1
 			    || poly->coords[i].x > pvr.draw_x2
