@@ -1950,9 +1950,9 @@ static void poly_enqueue(pvr_list_t list, const struct poly *poly)
 			pvr_start_scene(list);
 
 		poly_draw_now(poly);
-	} else if (unlikely(pvr.polybuf_cnt_start == __array_size(polybuf))) {
-		printf("Poly buffer overflow\n");
 	} else {
+		assert(pvr.polybuf_cnt_start < __array_size(polybuf));
+
 		poly_copy(&polybuf[pvr.polybuf_cnt_start++], poly);
 	}
 }
