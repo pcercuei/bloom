@@ -1821,7 +1821,6 @@ static void poly_draw_now(const struct poly *poly)
 			hdr.m2.blend_dst_acc2 = true;
 			hdr.m2.shading = PVR_TXRENV_MODULATE;
 			hdr.modifier.m2.blend_dst = PVR_BLEND_ZERO;
-			hdr.modifier.m2.blend_src = PVR_BLEND_ZERO;
 			hdr.modifier.m2.blend_dst_acc2 = true;
 
 			draw_prim(&hdr, coords, voffset, colors_alt,
@@ -1846,7 +1845,6 @@ static void poly_draw_now(const struct poly *poly)
 
 			hdr.m2.blend_src_acc2 = false;
 			hdr.modifier.m2.blend_src_acc2 = false;
-			hdr.modifier.m2.blend_src = PVR_BLEND_ONE;
 		} else {
 			for (i = 0; i < nb; i++)
 				colors_alt[i] = 0x808080;
@@ -1946,9 +1944,7 @@ static void pvr_set_list(pvr_list_t list)
 		poly_textured.modifier.m2 = (pvr_poly_hdr_mode2_t){
 			.fog_type = PVR_FOG_DISABLE,
 			.blend_dst = PVR_BLEND_ONE,
-			.blend_src = PVR_BLEND_ONE,
-			.shading = PVR_TXRENV_MODULATE,
-			.alpha = true,
+			.blend_src = PVR_BLEND_ZERO,
 		};
 	}
 }
