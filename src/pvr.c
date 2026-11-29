@@ -1815,6 +1815,9 @@ static void poly_draw_now(const struct poly *poly)
 			hdr.m2.blend_dst = PVR_BLEND_ZERO;
 			hdr.m2.blend_dst_acc2 = true;
 			hdr.m2.shading = PVR_TXRENV_MODULATE;
+			hdr.modifier.m2.blend_dst = PVR_BLEND_ZERO;
+			hdr.modifier.m2.blend_src = PVR_BLEND_ZERO;
+			hdr.modifier.m2.blend_dst_acc2 = true;
 
 			draw_prim(&hdr, coords, voffset, colors_alt,
 				  nb, z, 0x00808080, flags);
@@ -1829,12 +1832,17 @@ static void poly_draw_now(const struct poly *poly)
 			hdr.m2.blend_dst = PVR_BLEND_INVSRCALPHA;
 			hdr.m2.blend_dst_acc2 = false;
 			hdr.m2.shading = PVR_TXRENV_REPLACE;
+			hdr.modifier.m2.blend_dst = PVR_BLEND_ONE;
+			hdr.modifier.m2.blend_src_acc2 = true;
+			hdr.modifier.m2.blend_dst_acc2 = false;
 			z = get_zvalue(zoffset + 1);
 
 			draw_prim(&hdr, coords, voffset, colors_alt,
 				  nb, z, 0, flags);
 
 			hdr.m2.blend_src_acc2 = false;
+			hdr.modifier.m2.blend_src_acc2 = false;
+			hdr.modifier.m2.blend_src = PVR_BLEND_ONE;
 		} else {
 			for (i = 0; i < nb; i++)
 				colors_alt[i] = 0x808080;
