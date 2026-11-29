@@ -2625,6 +2625,7 @@ static void process_gpu_commands(void)
 				buf++;
 			}
 
+			#pragma GCC unroll 1
 			for (i = 0; i < nb; i++) {
 				if (!(textured && raw_tex) && (i == 0 || multicolor)) {
 					/* BGR->RGB swap */
