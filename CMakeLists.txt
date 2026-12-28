@@ -453,3 +453,8 @@ execute_process(
 kos_add_romdisk(bloom ${CMAKE_BINARY_DIR}/romdisk)
 
 configure_file(src/bloom-config.h.cmakein bloom-config.h @ONLY)
+
+option(WITH_TESTS "Build the unit tests" OFF)
+if (WITH_TESTS)
+	add_subdirectory(test)
+endif()
