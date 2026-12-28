@@ -161,6 +161,18 @@ set_source_files_properties(
 	${PCSX_REAL_DIR}/libpcsxcore/psxmem.c
 	PROPERTIES COMPILE_DEFINITIONS psxMemReset=psxMemReset_dummy
 )
+
+option(WITH_SH4_GTE "Use the SH-4 assembly version of the GTE" ON)
+if (WITH_SH4_GTE)
+	target_sources(libpcsxcore PRIVATE
+		src/gte_sh4.c
+		src/gte_sh4.S
+	)
+	set_source_files_properties(
+		${PCSX_REAL_DIR}/libpcsxcore/gte.c
+		PROPERTIES COMPILE_DEFINITIONS gteGetHandler=gteGetHandler_c
+	)
+endif()
 target_include_directories(libpcsxcore PUBLIC
 	${PCSX_REAL_DIR}/include
 	${PCSX_REAL_DIR}

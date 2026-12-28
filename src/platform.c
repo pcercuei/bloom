@@ -99,7 +99,8 @@ static void dc_vout_set_mode(int w, int h, int raw_w, int raw_h, int bpp)
 	screen_fw = (float)SCREEN_WIDTH / (float)raw_w;
 	screen_fh = (float)SCREEN_HEIGHT / (float)raw_h;
 
-	if (HARDWARE_ACCELERATED) {
+	/* With the SH-4 GTE, XMTRX belongs to the GTE */
+	if (HARDWARE_ACCELERATED && !WITH_SH4_GTE) {
 		matrix_t matrix = {
 			{ screen_fw, 0.0f, 0.0f, 0.0f },
 			{ 0.0f, screen_fh, 0.0f, 0.0f },

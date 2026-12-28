@@ -1172,8 +1172,16 @@ static void draw_prim(const pvr_poly_hdr_t *hdr,
 		register float fr2 asm("fr2") = (float)coords[i].u;
 		register float fr3 asm("fr3") = (float)(coords[i].v + voffset);
 
+#if WITH_SH4_GTE
+		/* XMTRX belongs to the GTE */
+		fr0 *= screen_fw;
+		fr1 *= screen_fh;
+		fr2 *= 1.0f / 256.0f;
+		fr3 *= 1.0f / 1024.0f;
+#else
 		asm inline("ftrv xmtrx, fv0\n"
 			   : "+f"(fr0), "+f"(fr1), "+f"(fr2), "+f"(fr3));
+#endif
 
 		vert = pvr_dr_target();
 
