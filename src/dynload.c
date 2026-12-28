@@ -65,6 +65,8 @@ long CALLBACK SPUopen(void);
 long CALLBACK SPUclose(void);
 void CALLBACK SPUsetCDvol(unsigned char ll, unsigned char lr,
 			  unsigned char rl, unsigned char rr, unsigned int cycle);
+long CALLBACK SPUfreeze(int mode, SPUFreeze_t *pF, unsigned short **ram,
+			void *pF2, unsigned int cycles);
 
 static const struct sym spu_syms[] = {
 	BIND_SYM(SPUinit),
@@ -77,6 +79,7 @@ static const struct sym spu_syms[] = {
 	BIND_SYM(SPUreadDMAMem),
 	BIND_SYM(SPUplayADPCMchannel),
 	BIND_SYM(SPUsetCDvol),
+	BIND_SYM(SPUfreeze),
 	BIND_SYM(SPUregisterCallback),
 	BIND_SYM(SPUregisterCDDAVolume),
 	BIND_SYM(SPUplayCDDAchannel),

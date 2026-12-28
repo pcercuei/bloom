@@ -9,6 +9,10 @@
 #include <dc/sound/sound.h>
 #include <dc/spu.h>
 
+#include <psemu_plugin_defs.h>
+#include <stdlib.h>
+#include <string.h>
+
 #define H_SPUirqAddr     0x0da4
 #define H_SPUaddr        0x0da6
 #define H_SPUdata        0x0da8
@@ -218,6 +222,40 @@ void SPUreadDMAMem(unsigned short *addr, int size, unsigned int cycles)
 
 void SPUplayADPCMchannel(void *xap, unsigned int cycles, int is_start)
 {
+}
+
+/* Load only. Called first to get a buffer for the sound RAM, then again once
+ * it's filled. */
+long SPUfreeze(int mode, SPUFreeze_t *pF, unsigned short **ram,
+	       void *pF2, unsigned int cycles)
+{
+	static void *buf;
+	unsigned long reg;
+	uint16_t val;
+
+	if (mode != 0)
+		return 0;
+
+	if (!pF) {
+		buf = malloc(512 * 1024);
+		*ram = buf;
+		return 1;
+	}
+
+	spu_memload(spu_mem, buf, 512 * 1024);
+	free(buf);
+	buf = NULL;
+
+	for (reg = 0xc00; reg < 0xc00 + sizeof(pF->SPUPorts); reg += 2) {
+		/* This would write to the sound RAM */
+		if (reg == H_SPUdata)
+			continue;
+
+		memcpy(&val, &pF->SPUPorts[reg - 0xc00], sizeof(val));
+		SPUwriteRegister(reg, val, cycles);
+	}
+
+	return 1;
 }
 
 void SPUsetCDvol(unsigned char ll, unsigned char lr,

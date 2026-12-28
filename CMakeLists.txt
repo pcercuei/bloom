@@ -249,6 +249,7 @@ if (SPU_PLUGIN STREQUAL Null)
 	target_link_libraries(spu PUBLIC libpcsxcore)
 elseif(SPU_PLUGIN STREQUAL AICA)
 	add_library(spu STATIC src/aica.c)
+	target_link_libraries(spu PUBLIC libpcsxcore)
 endif()
 
 add_executable(bloom
