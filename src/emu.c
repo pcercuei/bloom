@@ -101,20 +101,34 @@ static void emu_exit(uint8_t, uint32_t)
 	psxRegs.stop = 1;
 }
 
+static void *load_sstate_thread(void *path)
+{
+	return (void *)LoadState(path);
+}
+
 static int load_boot_sstate(const char *path)
 {
+	/* LoadState needs more stack than the main thread has (64 KiB) */
+	const kthread_attr_t attr = {
+		.stack_size = 128 * 1024,
+		.prio = PRIO_DEFAULT,
+		.label = "sstate",
+	};
+	void *ret_ptr = (void *)-1;
+	kthread_t *thd;
 	void *mapped_psxR = psxRegs.ptrs.psxR;
-	int ret;
 
 	/* LoadState writes the BIOS area, so we can't use the read-only virtual
 	 * mapping - temporarily switch to the backing area */
 	psxRegs.ptrs.psxR = (void *)(_arch_mem_top + 0x10000);
 
-	ret = LoadState(path);
+	thd = thd_create_ex(&attr, load_sstate_thread, (void *)path);
+	if (thd)
+		thd_join(thd, &ret_ptr);
 
 	psxRegs.ptrs.psxR = mapped_psxR;
 
-	return ret;
+	return (int)ret_ptr;
 }
 
 bool emu_check_cd(const char *path)
