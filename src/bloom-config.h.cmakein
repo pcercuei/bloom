@@ -33,5 +33,6 @@
 #cmakedefine01 WITH_CLIPPING
 #cmakedefine01 WITH_EMBEDDED_BIOS_PATH
 #cmakedefine01 WITH_FASTBOOT
+#cmakedefine01 WITH_SH4_GTE
 
 #endif /* BLOOM_CONFIG_H */

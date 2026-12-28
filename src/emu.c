@@ -27,6 +27,7 @@
 
 #include "bloom-config.h"
 #include "emu.h"
+#include "gte_sh4.h"
 #include "pvr.h"
 
 int fs_fat_init(void);
@@ -247,6 +248,10 @@ int main(int argc, char **argv)
 			printf("Loaded savestate %s\n", WITH_BOOT_SSTATE);
 
 		psxRegs.stop = 0;
+
+		/* The menu may have used XMTRX */
+		if (WITH_SH4_GTE)
+			gte_sh4_invalidate();
 
 		while (!psxRegs.stop)
 			psxCpu->Execute(&psxRegs);
