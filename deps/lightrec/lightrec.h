@@ -166,6 +166,10 @@ __api void lightrec_set_target_cycle_count(struct lightrec_state *state,
 					   u32 cycles);
 __api void lightrec_set_cycles_per_opcode(struct lightrec_state *state, u32 cycles);
 
+__api _Bool lightrec_get_and_reset_rmatrix_modified(struct lightrec_state *state);
+__api _Bool lightrec_get_and_reset_lmatrix_modified(struct lightrec_state *state);
+__api _Bool lightrec_get_and_reset_cmatrix_modified(struct lightrec_state *state);
+
 #ifdef __cplusplus
 };
 #endif

@@ -2566,6 +2566,7 @@ static void rec_cp2_basic_CTC2(struct lightrec_cstate *state,
 	const union code c = block->opcode_list[offset].c;
 	jit_state_t *_jit = block->_jit;
 	u8 rt, tmp, tmp2;
+	u16 offt;
 
 	_jit_name(block->_jit, __func__);
 
@@ -2573,6 +2574,21 @@ static void rec_cp2_basic_CTC2(struct lightrec_cstate *state,
 		/* We must call cop2_notify, handle that in C. */
 		rec_mtc(state, block, offset);
 		return;
+	}
+
+	if (c.r.rd <= 23) {
+		tmp = lightrec_alloc_reg_in(reg_cache, _jit, 0, 0);
+
+		if (c.r.rd <= 7)
+			offt = lightrec_offset(rmatrix_unmodified);
+		else if (c.r.rd <= 15)
+			offt = lightrec_offset(lmatrix_unmodified);
+		else
+			offt = lightrec_offset(cmatrix_unmodified);
+
+		jit_stxi_c(offt, LIGHTREC_REG_STATE, tmp);
+
+		lightrec_free_reg(reg_cache, tmp);
 	}
 
 	rt = lightrec_alloc_reg_in(reg_cache, _jit, c.r.rt, 0);

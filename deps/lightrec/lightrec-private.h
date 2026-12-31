@@ -171,6 +171,9 @@ struct lightrec_state {
 	u32 curr_pc;
 	u32 next_pc;
 	u8 in_delay_slot_n;
+	u8 rmatrix_unmodified;
+	u8 lmatrix_unmodified;
+	u8 cmatrix_unmodified;
 	u32 current_cycle;
 	u32 target_cycle;
 	u32 exit_flags;

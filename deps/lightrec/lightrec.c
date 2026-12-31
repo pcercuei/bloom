@@ -614,6 +614,13 @@ static void lightrec_mtc2(struct lightrec_state *state, u8 reg, u32 data)
 
 static void lightrec_ctc2(struct lightrec_state *state, u8 reg, u32 data)
 {
+	if (reg <= 7)
+		state->rmatrix_unmodified = 0;
+	else if (reg <= 15)
+		state->lmatrix_unmodified = 0;
+	else if (reg <= 23)
+		state->cmatrix_unmodified = 0;
+
 	switch (reg) {
 	case 4:
 	case 12:
@@ -2159,4 +2166,31 @@ void lightrec_set_cycles_per_opcode(struct lightrec_state *state, u32 cycles)
 
 	if (ENABLE_THREADED_COMPILER)
 		lightrec_recompiler_unpause(state->rec);
+}
+
+bool lightrec_get_and_reset_rmatrix_modified(struct lightrec_state *state)
+{
+	bool ret = state->rmatrix_unmodified == 0;
+
+	state->rmatrix_unmodified = 0xff;
+
+	return ret;
+}
+
+bool lightrec_get_and_reset_lmatrix_modified(struct lightrec_state *state)
+{
+	bool ret = state->lmatrix_unmodified == 0;
+
+	state->lmatrix_unmodified = 0xff;
+
+	return ret;
+}
+
+bool lightrec_get_and_reset_cmatrix_modified(struct lightrec_state *state)
+{
+	bool ret = state->cmatrix_unmodified == 0;
+
+	state->cmatrix_unmodified = 0xff;
+
+	return ret;
 }
