@@ -21,6 +21,7 @@
 
 #include "bloom-config.h"
 #include "emu.h"
+#include "matrix.h"
 #include "pvr.h"
 
 #define FRAME_WIDTH 1024
@@ -1606,6 +1607,9 @@ static void poly_draw_now(const struct poly *poly)
 	pvr_poly_hdr_t hdr, *poly_hdr;
 	pvr_ptr_t tex = NULL;
 	float z;
+
+	if (unlikely(curr_matrix != MAT_IS_SCREEN_SCALE))
+		bloom_set_curr_matrix(MAT_IS_SCREEN_SCALE);
 
 	if (WITH_CLIPPING && unlikely(poly->flags & POLY_TILECLIP)) {
 		/* We'll send a new header, so the next poly can't reuse the

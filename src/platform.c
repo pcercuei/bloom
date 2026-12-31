@@ -11,7 +11,6 @@
 
 #include <kos/thread.h>
 #include <arch/timer.h>
-#include <dc/matrix.h>
 #include <dc/pvr.h>
 #include <dc/sq.h>
 #include <dc/video.h>
@@ -23,6 +22,7 @@
 
 #include "bloom-config.h"
 #include "emu.h"
+#include "matrix.h"
 #include "pvr.h"
 
 #define MAX_LAG_FRAMES 3
@@ -100,14 +100,9 @@ static void dc_vout_set_mode(int w, int h, int raw_w, int raw_h, int bpp)
 	screen_fh = (float)SCREEN_HEIGHT / (float)raw_h;
 
 	if (HARDWARE_ACCELERATED) {
-		matrix_t matrix = {
-			{ screen_fw, 0.0f, 0.0f, 0.0f },
-			{ 0.0f, screen_fh, 0.0f, 0.0f },
-			{ 0.0f, 0.0f, 1.0f / 256.0f, 0.0f },
-			{ 0.0f, 0.0f, 0.0f, 1.0f / 1024.0f },
-		};
-
-		mat_load(&matrix);
+		/* Force re-loading the screen matrix */
+		if (curr_matrix == MAT_IS_SCREEN_SCALE)
+			bloom_set_curr_matrix(MAT_IS_NONE);
 	}
 }
 

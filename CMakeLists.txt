@@ -147,7 +147,7 @@ target_include_directories(libpcsxcore PUBLIC
 	${PCSX_REAL_DIR}/include
 	${PCSX_REAL_DIR}
 )
-target_include_directories(libpcsxcore PRIVATE ${LIGHTREC_REAL_DIR})
+target_include_directories(lightrec INTERFACE ${LIGHTREC_REAL_DIR})
 target_include_directories(libpcsxcore INTERFACE ${PCSX_REAL_DIR})
 target_compile_definitions(libpcsxcore PUBLIC
 	LIGHTREC
@@ -260,6 +260,7 @@ add_executable(bloom
 	src/emu.c
 	src/genmenu.cpp
 	src/input.c
+	src/matrix.c
 	src/mcd.c
 	src/mmap.c
 	src/platform.c
