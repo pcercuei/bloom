@@ -259,6 +259,7 @@ add_executable(bloom
 	src/dynload.c
 	src/emu.c
 	src/genmenu.cpp
+	src/gte.c
 	src/input.c
 	src/matrix.c
 	src/mcd.c

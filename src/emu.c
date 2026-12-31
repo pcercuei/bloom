@@ -168,6 +168,7 @@ int main(int argc, char **argv)
 	if (WITH_SDCARD)
 		sdcard_init();
 
+	gte_init();
 	input_init();
 
 	init_config();
