@@ -1974,6 +1974,37 @@ static void pvr_start_scene(pvr_list_t list)
 	}
 }
 
+static void polybuf_render_from_start(void);
+static void polybuf_render_from_end(void);
+
+__noinline
+static void poly_flush(void)
+{
+	printf("Poly buffer flush\n");
+
+	pvr_list_finish();
+
+	if (likely(pvr.polybuf_cnt_start)) {
+		pvr_set_list(PVR_LIST_PT_POLY);
+		pvr_reset_tile_clip();
+		polybuf_render_from_start();
+		pvr_list_finish();
+	}
+
+	if (likely(pvr.polybuf_cnt_end < __array_size(polybuf))) {
+		pvr_set_list(PVR_LIST_TR_POLY);
+		pvr_reset_tile_clip();
+		polybuf_render_from_end();
+		pvr_list_finish();
+	}
+
+	pvr_list_continue();
+	pvr_list_begin(PVR_LIST_OP_POLY);
+
+	pvr.polybuf_cnt_start = 0;
+	pvr.polybuf_cnt_end = __array_size(polybuf);
+}
+
 __pvr
 static void poly_enqueue(pvr_list_t list, const struct poly *poly)
 {
@@ -1983,7 +2014,8 @@ static void poly_enqueue(pvr_list_t list, const struct poly *poly)
 
 		poly_draw_now(poly);
 	} else {
-		assert(pvr.polybuf_cnt_start != pvr.polybuf_cnt_end);
+		if (unlikely(pvr.polybuf_cnt_start == pvr.polybuf_cnt_end))
+			poly_flush();
 
 		if (list == PVR_LIST_TR_POLY)
 			poly_copy(&polybuf[--pvr.polybuf_cnt_end], poly);

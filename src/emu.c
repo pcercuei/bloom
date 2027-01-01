@@ -150,6 +150,7 @@ static pvr_init_params_t pvr_init_params_fsaa = {
 	.vertex_buf_size = 768 * 1024,
 	.fsaa_enabled = WITH_FSAA,
 	.opb_overflow_count = 3,
+	.list_group_count = HARDWARE_ACCELERATED ? PVR_MAX_LIST_GROUPS : 0,
 };
 
 int main(int argc, char **argv)
