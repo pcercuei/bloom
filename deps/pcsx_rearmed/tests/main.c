@@ -340,6 +340,81 @@ static void test_cdrom_seek_resp2_cancel(struct tstate *st)
         cdrom_dump_hist(st);
 }
 
+// Pause sent while SeekL is still running, as some games do (no wait for
+// the seek's INT2), then resent until it is accepted. Pause during the seek
+// may fail with "not ready", but the seek still finishes and a later Pause
+// must work; the drive must not stay in the seeking state.
+static void test_cdrom_seek_resp2_cancel_pause(struct tstate *st)
+{
+    u8 rirq = 0, rx[16];
+    int i, s, r = -1;
+    st->cd_hist_pos = 0xff;
+    st->tf_grp = 0;
+
+    assert_eq(st, cdr_do_cmd(st, CdlSetloc, prm3(0, 9, 0), NULL, rx), 1);
+    assert_eq(st, cdr_do_cmd(st, CdlSeekL, prm0(), NULL, rx), 1);
+    for (s = 0; s < 200; s++) {
+        r = cdr_do_cmd(st, CdlPause, prm0(), &rirq, rx);
+        if (r != 2) // an error response has 2 bytes, Acknowledge 1
+            break;
+        delay(st, 5000);
+    }
+    assert_eq(st, rirq, Acknowledge);
+    assert_eq(st, r, 1);
+    if (rirq == Acknowledge) {
+        assert_eq(st, cdr_poll_read_2nd(st, Complete, rx), 1);
+        assert_eq(st, rx[0], STATUS_ROTATING);
+    }
+    assert_eq(st, cdr_do_cmd(st, CdlNop, prm0(), NULL, rx), 1);
+    assert_eq(st, rx[0], STATUS_ROTATING);
+    // the above CdlPause spam seems to mess up the controller,
+    // further non-status command takes much longer that usual
+    assert_eq(st, cdr_do_cmd(st, CdlSetloc, prm3(0, 2, 0), NULL, rx), 1);
+    assert_eq(st, cdr_do_cmd(st, CdlSeekL, prm0(), NULL, rx), 1);
+    for (i = 0; i < 3; i++) {
+        r = cdr_poll_irq(st, 1, 0);
+        if ((r & 0x1f) != 0)
+            break;
+    }
+    assert_eq(st, (r & 0x1f), Complete);
+    //printf("lirq %x #%d, spams: %d\n", r, i, s);
+    if (st->tf_grp) {
+        printf("seek+pause: %d pause retries, last irq %02x\n", s, rirq);
+        cdrom_dump_hist(st);
+    }
+}
+
+static void test_cdrom_reset(struct tstate *st)
+{
+    u8 rirq, rx[16];
+    st->cd_hist_pos = 0xff;
+    st->tf_grp = 0;
+    assert_eq(st, cdr_do_cmd(st, CdlSetloc, prm3(0, 2, 0), NULL, rx), 1);
+    assert_eq(st, rx[0], STATUS_ROTATING);
+    assert_eq(st, cdr_do_cmd(st, CdlReadN, prm0(), NULL, rx), 1);
+    assert_eq(st, rx[0], STATUS_ROTATING);
+    assert_eq(st, cdr_poll_read_2nd(st, DataReady, rx), 1);
+    assert_eq(st, cdr_do_cmd(st, CdlGetlocL, prm0(), NULL, rx), 8);
+    assert_eq(st, rx[0], 0);
+    assert_eq(st, rx[1], 2);
+    assert_eq(st, cdr_do_cmd(st, CdlGetlocP, prm0(), NULL, rx), 8);
+    assert_eq(st, rx[0], 1); // track
+    assert_eq(st, rx[1], 1); // index
+    assert_eq(st, rx[2], 0); // mm (track)
+    assert_eq(st, rx[3], 0);
+    assert_eq(st, rx[5], 0); // mm (abs)
+    assert_eq(st, rx[6], 2);
+
+    assert_eq(st, cdr_do_cmd(st, CdlReset, prm0(), &rirq, rx), 1);
+    assert_eq(st, rx[0], STATUS_ROTATING | STATUS_READ);
+    assert_eq(st, cdr_poll_read_2nd(st, Complete, rx), 1);
+    assert_eq(st, rx[0], STATUS_ROTATING);
+    assert_eq(st, cdr_do_cmd(st, CdlGetlocL, prm0(), NULL, rx), 8);
+    assert_eq(st, cdr_do_cmd(st, CdlGetlocP, prm0(), NULL, rx), 8);
+    if (st->tf_grp)
+        cdrom_dump_hist(st);
+}
+
 #define ctc2(v, r) asm volatile("ctc2 %0, $" #r :: "r"(v))
 #define mtc2(v, r) asm volatile("mtc2 %0, $" #r :: "r"(v))
 
@@ -468,27 +543,166 @@ static void test_gte_rtps(struct tstate *st)
     }
 }
 
+// dynarec load/store groups, see grp_ld in ndrc.S
+static u32 grp_buf[8];
+
+static u32 grp_ld_expect(const volatile u8 *p)
+{
+    u32 v0, t1, t5, t2, t3, t4;
+    v0 = *(volatile u32 *)p;
+    t1 = *(volatile u32 *)(p + 4);
+    t5 = v0 << 1;
+    t2 = *(volatile u16 *)(p + 8);
+    v0 = t1 ^ t5;
+    t3 = (signed char)p[13];
+    v0 += t2;
+    t4 = *(volatile s16 *)(p - 2);
+    v0 += t3;
+    t1 = *(volatile u32 *)(p + 12);
+    v0 += t4;
+    return v0 ^ (t1 << 3);
+}
+
+static void grp_fill(volatile u32 *p, u32 seed)
+{
+    int i;
+    for (i = -1; i < 5; i++)
+        p[i] = seed * (i + 3) ^ 0x80c0a0f1u;
+}
+
+static void grp_st_check(struct tstate *st, const volatile u8 *p, u32 val)
+{
+    assert_eq(st, *(volatile u32 *)p, val);
+    assert_eq(st, *(volatile u32 *)(p + 4), val + 1);
+    assert_eq(st, *(volatile u16 *)(p + 8), val & 0xffff);
+    assert_eq(st, p[11], (val + 1) & 0xff);
+    assert_eq(st, *(volatile u32 *)(p - 4), val + 1);
+}
+
+static void test_grp(struct tstate *st)
+{
+    u8 *ram = (u8 *)&grp_buf[2];
+    u32 ram_u = (u32)ram & 0x1fffffff;
+    u8 *spad = (u8 *)0x1f800200;
+    u8 *rom = (u8 *)0xbfc00100;
+    u8 *ld_a[] = { ram, (u8 *)ram_u, (u8 *)(ram_u | 0xa0000000), spad,
+                   (u8 *)(ram_u | 0x00600000), rom, ram };
+    u8 *ld_b[] = { spad, ram, (u8 *)ram_u, rom, spad };
+    u8 *st_a[] = { ram, (u8 *)ram_u, (u8 *)(ram_u | 0xa0000000),
+                   (u8 *)(ram_u | 0x00200000), spad, ram };
+    u8 *st_b[] = { spad, ram, (u8 *)(ram_u | 0x00600000), spad };
+    u32 i, r, val;
+    int cnt;
+
+    grp_fill((u32 *)ram, 0x1234567);
+    grp_fill((u32 *)spad, 0x1234567);
+    for (i = 0; i < ARRAY_SIZE(ld_a); i++) {
+        cnt = 0;
+        r = grp_ld_a(ld_a[i], &cnt);
+        assert_eq(st, r, grp_ld_expect(ld_a[i]));
+        assert_eq(st, cnt, 1);
+    }
+    grp_fill((u32 *)ram, 0x89abcd3);
+    grp_fill((u32 *)spad, 0x5432af1);
+    for (i = 0; i < ARRAY_SIZE(ld_b); i++) {
+        cnt = 0;
+        r = grp_ld_b(ld_b[i], &cnt);
+        assert_eq(st, r, grp_ld_expect(ld_b[i]));
+        assert_eq(st, cnt, 1);
+    }
+    for (i = 0; i < ARRAY_SIZE(st_a); i++) {
+        u8 *p = st_a[i] == spad ? spad : ram;
+        val = 0x8001fe17 + i * 0x01010203;
+        grp_fill((u32 *)p, 0);
+        cnt = 0;
+        grp_st_a(st_a[i], &cnt, val);
+        grp_st_check(st, p, val);
+        assert_eq(st, cnt, 1);
+    }
+    for (i = 0; i < ARRAY_SIZE(st_b); i++) {
+        u8 *p = st_b[i] == spad ? spad : ram;
+        val = 0x7f32a5c1 + i * 0x02030405;
+        grp_fill((u32 *)p, 0);
+        cnt = 0;
+        grp_st_b(st_b[i], &cnt, val);
+        grp_st_check(st, p, val);
+        assert_eq(st, cnt, 1);
+    }
+    for (i = 0; i < 4; i++) {
+        u8 *p = (i & 1) ? spad : ram;
+        u8 *pa = i == 2 ? (u8 *)(ram_u | 0x00200000) : p;
+        val = 0x13579bdf + i * 0x11111111;
+        cnt = 0;
+        r = grp_c2_a(pa, &cnt, val);
+        assert_eq(st, r, (val << 1) ^ (val + 1));
+        assert_eq(st, *(volatile u32 *)(p + 8), val);
+        assert_eq(st, cnt, 1);
+        p = (i & 1) ? ram : spad;
+        cnt = 0;
+        r = grp_c2_b(p, &cnt, ~val);
+        assert_eq(st, r, (~val << 1) ^ (~val + 1));
+        assert_eq(st, cnt, 1);
+    }
+}
+
+// see rom_ptr_check in ndrc.S, only for BIOSes with a RAM address there
+static int rom_ptr_usable(void)
+{
+    return (*(volatile u32 *)0xbfc00020 >> 21) == 0;
+}
+
+static int rom_ptr_load_t(int *unused)
+{
+    return rom_ptr_usable() ? rom_ptr_load(unused) : 0;
+}
+
+static int rom_ptr_store_t(int *unused)
+{
+    return rom_ptr_usable() ? rom_ptr_store(unused) : 0;
+}
+
 static const struct {
     const char *name;
     int (*test)(int *array_012); // returns 1 if failed
 } func_tests[] = {
     { "cpu_delay0",   cpu_delay0 },
     { "cpu_delay1",   cpu_delay1 },
+#ifndef LIGHTREC // https://github.com/pcercuei/lightrec/issues/35
     { "cpu_delay_j0", cpu_delay_j0 },
     { "cpu_delay_j1", cpu_delay_j1 },
+    { "cpu_delay_jr", cpu_delay_jr },
+#endif
+    { "smc_sw_reg",   smc_sw_reg },
+    { "smc_sw_reg_k1", smc_sw_reg_k1 },
+    { "smc_sw_reg_ku", smc_sw_reg_ku },
+    { "smc_sw_c",     smc_sw_c },
+    { "smc_sw_c_k1",  smc_sw_c_k1 },
+    { "smc_sw_c_ku",  smc_sw_c_ku },
+    { "smc_sh",       smc_sh },
+    { "smc_sb",       smc_sb },
+    { "smc_swlr",     smc_swlr },
+    { "smc_swc2",     smc_swc2 },
+    { "smc_many",     smc_many },
+    { "smc_toggle",   smc_toggle },
+    { "smc_exec_k1",  smc_exec_k1 },
+#ifndef LIGHTREC
+    { "smc_multi",    smc_multi },    // doesn't work in CI only??
+    { "smc_self",     smc_self },
+#endif
+    { "rom_ptr_load",  rom_ptr_load_t },
+    { "rom_ptr_store", rom_ptr_store_t },
 };
 
 int main()
 {
     struct tstate st = { (u8 *)0x1f800000, 0, };
     int array_012[] = { 0, 1, 2 };
-    register u32 ra asm("ra");
     u8 rirq, buf[16];
     int have_cd;
     int len;
     u32 i;
 
-    printf("started, ra=%x\n", ra);
+    printf("started, ra=%p\n", __builtin_return_address(0));
     printf("irq stat/mask %08x/%08x\n", HW16(st.hw, 0x1070), HW16(st.hw, 0x1074));
     HW32(st.hw, 0x1074) = 0;
     HW16(st.hw, 0x1124) = 0x200; // start counter2, clk/8
@@ -497,6 +711,7 @@ int main()
     asm volatile("mfc0 %0, $12; nop; or %0, %1; mtc0 %0, $12; nop"
         : "=&r"(len) : "r"(1u << 30));
     test_gte_rtps(&st);
+    test_grp(&st);
 
     // func_tests
     for (i = 0; i < ARRAY_SIZE(func_tests); i++) {
@@ -520,6 +735,8 @@ int main()
         test_cdrom_read_premature_pause(&st);
         test_cdrom_pause_resp2_cancel(&st);
         test_cdrom_seek_resp2_cancel(&st);
+        test_cdrom_seek_resp2_cancel_pause(&st);
+        test_cdrom_reset(&st);
     }
     else {
         test_cdrom_nocd(&st, buf[0] & STATUS_SHELLOPEN);

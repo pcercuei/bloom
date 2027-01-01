@@ -40,7 +40,7 @@
 
 #define ARRAY_SIZE(x) (sizeof(x) ? sizeof(x) / sizeof((x)[0]) : 0)
 
-#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
 #	define LE32TOH(x)	__builtin_bswap32(x)
 #	define HTOLE32(x)	__builtin_bswap32(x)
 #	define LE16TOH(x)	__builtin_bswap16(x)
@@ -77,7 +77,7 @@ Rcnt rcnts[4];
 
 void* code_buffer;
 
-static struct lightrec_state *lightrec_state;
+struct lightrec_state *lightrec_state;
 
 static bool use_lightrec_interpreter;
 static bool block_stepping;
@@ -94,12 +94,22 @@ extern void lightrec_code_inv(void *ptr, uint32_t len);
 
 static char cache_buf[64 * 1024];
 
+static void gte_unhandled(struct lightrec_registers_cp2 *regs, u32 code)
+{
+	log_unhandled("unhandled gte op %08x\n", code);
+}
+
 static lightrec_gte_handler_t get_gte_hdl(u32 code, bool nf)
 {
+	lightrec_gte_handler_t hdl;
+
 	if (nf)
-		return (lightrec_gte_handler_t)gteGetHandler_nf(code);
+		hdl = (lightrec_gte_handler_t)gteGetHandler_nf(code);
 	else
-		return (lightrec_gte_handler_t)gteGetHandler(code);
+		hdl = (lightrec_gte_handler_t)gteGetHandler(code);
+
+	/* lightrec calls the handler without a check */
+	return hdl ? hdl : gte_unhandled;
 }
 
 static bool has_interrupt(void)
@@ -664,8 +674,7 @@ static void lightrec_plugin_execute_block(psxRegisters *regs,
 
 static void lightrec_plugin_clear(u32 addr, u32 size)
 {
-	if ((addr == 0 && size == UINT32_MAX)
-	    || (lightrec_hacks & LIGHTREC_OPT_INV_DMA_ONLY))
+	if (addr == 0 && size == UINT32_MAX)
 		lightrec_invalidate_all(lightrec_state);
 	else
 		/* size * 4: PCSX uses DMA units */

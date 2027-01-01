@@ -116,7 +116,9 @@ DUMMY := $(shell git config --global --add safe.directory /builds/libretro/pcsx_
 endif
 
 TARGET_NAME := pcsx_rearmed
-ARCH_DETECTED := $(shell $(firstword $(CC)) -dumpmachine $(CFLAGS) | awk -F- '{print $$1}')
+# skip compiler wrappers like ccache when detecting
+CC_NOWRAP := $(firstword $(filter-out ccache sccache distcc %/ccache %/sccache %/distcc,$(CC)))
+ARCH_DETECTED := $(shell $(CC_NOWRAP) -dumpmachine $(CFLAGS) | awk -F- '{print $$1}')
 GIT_VERSION := " $(shell git rev-parse --short HEAD || echo unknown)"
 ifneq ($(GIT_VERSION)," unknown")
 	CFLAGS += -DGIT_VERSION=\"$(GIT_VERSION)\"
@@ -289,6 +291,33 @@ else ifeq ($(platform), libnx)
    DYNAREC = ari64
    HAVE_PHYSICAL_CDROM = 0
 
+# Nintendo Switch 2 (libounce)
+else ifeq ($(platform), libounce)
+   include $(DEVKITPRO)/libounce/switch2_rules
+   TARGET := $(TARGET_NAME)_libretro_$(platform).elf
+   TARGET_NRO := $(TARGET:.elf=.nro)
+   EXTRA_TARGETS += $(TARGET_NRO)
+
+   ARCH := arm64
+
+   # cppflags is set by the toolchain
+   CFLAGS += -O3 -fomit-frame-pointer -ffast-math $(CPPFLAGS)
+   CFLAGS += -DHAVE_LIBNX $(CPPFLAGS)
+   CFLAGS += -DHAVE_INTTYPES -DLSB_FIRST
+   CFLAGS += -ftree-vectorize
+
+   fpic := -fPIC
+   MAIN_LDFLAGS += -shared
+   MAIN_LDFLAGS += -Wl,-soname,$(TARGET_NRO)
+
+   HAVE_VFS_FD = 0
+   NO_POSIX_MEMALIGN := 1
+   NO_MMAP := 1 # for psxmem
+   LIBPTHREAD :=
+   BUILTIN_GPU = neon
+   DYNAREC = ari64
+   HAVE_PHYSICAL_CDROM = 0
+
 # Lakka Switch (arm64)
 else ifeq ($(platform), arm64)
    TARGET := $(TARGET_NAME)_libretro.so
@@ -365,7 +394,7 @@ else ifeq ($(platform), ctr)
 	endif
 	TARGET := $(TARGET_NAME)_libretro_ctr.a
 	CFLAGS += -DARM11 -D_3DS -D__3DS__
-	CFLAGS += -DGPU_UNAI_USE_FLOATMATH -DGPU_UNAI_USE_FLOAT_DIV_MULTINV
+	CFLAGS += -DGPU_UNAI_USE_FLOATMATH
 	CFLAGS += -march=armv6k -mtune=mpcore -mfloat-abi=hard -marm -mfpu=vfp -mtp=soft
 	CFLAGS += -mword-relocations
 	CFLAGS += -fomit-frame-pointer
@@ -599,7 +628,7 @@ else ifeq ($(platform), miyoo)
 	TARGET := $(TARGET_NAME)_libretro.so
 	fpic := -fPIC
 	CFLAGS += -mcpu=arm926ej-s -fsingle-precision-constant
-	CFLAGS += -DGPU_UNAI_USE_INT_DIV_MULTINV -D_MIYOO
+	CFLAGS += -D_MIYOO
 	ARCH = arm
 	BUILTIN_GPU = unai
 	DYNAREC = ari64
@@ -627,7 +656,7 @@ else ifeq ($(platform), emscripten)
    STATIC_LINKING = 1
    HAVE_PHYSICAL_CDROM = 0
    USE_LIBRETRO_VFS = 0
-   plugins/gpu_neon/psx_gpu/psx_gpu_simd.o: CFLAGS += -msse4.2
+   CFLAGS_GPU_SIMD = -msse4.2
 
 # Windows
 else
@@ -689,12 +718,14 @@ BUILTIN_GPU ?= peops
 SOUND_DRIVERS = libretro
 PLUGINS =
 NO_CONFIG_MAK = yes
+OBJDIR ?= obj/libretro-$(platform)$(if $(ARCH),-$(ARCH))
 
 $(info TARGET:      $(TARGET))
 $(info platform:    $(platform))
 $(info ARCH:        $(ARCH))
 $(info DYNAREC:     $(DYNAREC))
 $(info BUILTIN_GPU: $(BUILTIN_GPU))
+$(info OBJDIR:      $(OBJDIR))
 ifeq ($(ARCH),arm)
 $(info NEON_ASM:    $(if $(HAVE_NEON_ASM),$(HAVE_NEON_ASM),no))
 endif
@@ -705,9 +736,11 @@ $(info )
 
 include Makefile
 
-libpcsxcore/lightrec/ps3_code.o: libpcsxcore/lightrec/ps3_code.S
+$(OBJDIR)/libpcsxcore/lightrec/ps3_code.o: libpcsxcore/lightrec/ps3_code.S
+	@mkdir -p $(@D)
 	$(CC) -c $< -o $@
 
 # no special AS needed for gpu_neon
-plugins/gpu_neon/psx_gpu/psx_gpu_arm_neon.o: plugins/gpu_neon/psx_gpu/psx_gpu_arm_neon.S
+$(OBJDIR)/plugins/gpu_neon/psx_gpu/psx_gpu_arm_neon.o: plugins/gpu_neon/psx_gpu/psx_gpu_arm_neon.S
+	@mkdir -p $(@D)
 	$(CC) $(CFLAGS) -c $^ -o $@

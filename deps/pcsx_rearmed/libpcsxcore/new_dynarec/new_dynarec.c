@@ -23,13 +23,16 @@
 #include <stdint.h>
 #include <assert.h>
 #include <errno.h>
+#if P_HAVE_MMAP
 #include <sys/mman.h>
+#endif
 #include <unistd.h>
 #ifdef __MACH__
 #include <libkern/OSCacheControl.h>
 #endif
 #ifdef _3DS
 #include <3ds_utils.h>
+#include "3ds_memprotect.h"
 #endif
 #ifdef HAVE_LIBNX
 #include <switch.h>
@@ -46,6 +49,11 @@ static Jit g_jit;
 #include "compiler_features.h"
 #include "arm_features.h"
 
+#if !defined(NDEBUG) || defined(DRC_DBG) || defined(DRC_CMP_RUN)
+#define drc_unhandled printf
+#else
+#define drc_unhandled(...)
+#endif
 #ifndef ARRAY_SIZE
 #define ARRAY_SIZE(x) (sizeof(x) / sizeof(x[0]))
 #endif
@@ -177,6 +185,8 @@ enum stub_type {
   INVCODE_STUB = 14,
   OVERFLOW_STUB = 15,
   ALIGNMENT_STUB = 16,
+  GRPFAIL_STUB = 17,
+  LOADWU_STUB = 18,
 };
 
 // regmap_pre[i]    - regs before [i] insn starts; dirty things here that
@@ -227,6 +237,9 @@ struct link_entry
   u_int internal;
 };
 
+#define BLOCKF_NO_RESTORE (1u << 0) // must recompile after invalidation
+#define BLOCKF_NO_GRP     (1u << 1) // no load/store groups (see grp_analyze())
+
 struct block_info
 {
   struct block_info *next_by_vaddr;
@@ -239,10 +252,11 @@ struct block_info
   u_int tc_len;
   u_int reg_sv_flags; // bit0: no_save, else scratchpad val
   u_short jump_out_cnt;
-  u_short unused;
+  u_short flags; // BLOCKF_*
   u_char is_dirty;
   u_char inv_near_misses;
   u_short jump_in_cnt;
+  u_int grp_resume; // vaddr to resume at after a failed group check, 0 none
   struct {
     u_int vaddr;
     void *addr;
@@ -289,11 +303,19 @@ enum ls_width_type {
 static struct compile_info
 {
   int imm;
-  u_int ba;
+  union {
+    u_int ba;            // branch target (branches only)
+    struct {             // load/store group head, see grp_analyze()
+      short lo, hi;      // byte range touched, rel. to the head's address
+    } grp;
+  };
   int ccadj;
   signed char min_free_regs;
   signed char addr;
-  signed char reserved[2];
+  u_char grp_n;          // group run length, at the head insn
+  u_char grp_mem:1;      // a non-head group member (vs other insns in the run)
+  u_char grp_addr:1;     // group member still needs its address (smc check)
+  u_char ls_swl_first:1; // OP_PSEUDO_SWLR: the swl came first
 } cinfo[MAXBLOCK];
 
   static u_char *out;
@@ -309,6 +331,15 @@ static struct compile_info
   static u_int smrv_strong; // mask or regs that are likely to have correct values
   static u_int smrv_weak; // same, but somewhat less likely
   static u_int smrv_strong_next; // same, but after current insn executes
+  // load/store groups: runs of loads/stores with the same base reg, the
+  // range is checked once at the first access, see grp_analyze()
+  static int grp_act_head = -1, grp_act_end = -1, grp_head_imm;
+  static int grp_head_ro = -1;         // head can access via [ro, addr]
+  static int grp_head_a = -1;          // .. or via [addr] (identity mapped)
+  // HOST_TEMPREG holds the group's address, another user of it ends the
+  // group early (see host_tempreg_clobbered(), grp_dep())
+  static u_char grp_tempreg_held, grp_tempreg_lost;
+  static int grp_fails; // since the last clear_full, enables grp_failed_block()
   static u_int smrv_weak_next;
   // see 'struct regstat' for a description
   static signed char regmap_pre[MAXBLOCK][HOST_REGS];
@@ -353,14 +384,20 @@ struct compile_state
   int linkcount;
   int8_t is_delayslot;
   int8_t maybe_cache_isolated;
-  int8_t unused[2];
+  int8_t no_grp; // a group check failed in this block before
+  int8_t unused;
   void *instr_addr[MAXBLOCK];
   struct link_entry link_addr[MAXBLOCK];
   uint64_t unneeded_reg[MAXBLOCK];
   uint64_t branch_unneeded_reg[MAXBLOCK];
 };
 
+#if !defined(DRC_DBG) && !defined(DRC_CMP_RUN)
   #define HACK_ENABLED(x) ((ndrc_g.hacks | ndrc_g.hacks_pergame) & (x))
+#else
+  // stalls depend on avalable regs
+  #define HACK_ENABLED(x) ((NDHACK_NO_STALLS|NDHACK_NO_COMPAT_HACKS) & (x))
+#endif
 
   /* registers that may be allocated */
   /* 1-31 gpr */
@@ -408,6 +445,16 @@ struct compile_state
 #define C2LS 28   // Coprocessor 2 load/store
 #define C2OP 29   // Coprocessor 2 operation
 #define INTCALL 30// Call interpreter to handle rare corner cases
+
+// lwl+lwr pairs become one unaligned load (and swl+swr a store), done with
+// unaligned host ldr/str where available, else 2 aligned ldr / 4 strb
+#if defined(__arm__) && !defined(HAVE_ARMV6)
+#define NO_UNALIGNED_LDST
+#endif
+// pseudo opcodes (beyond the 6-bit range) for merged lwl+lwr, swl+swr
+#define OP_PSEUDO_LWLR 0x40 // itype LOAD
+#define OP_PSEUDO_SWLR 0x41 // itype STORE
+#define is_pseudo_lr(i) (dops[i].opcode == OP_PSEUDO_LWLR || dops[i].opcode == OP_PSEUDO_SWLR)
 
   /* branch codes */
 #define TAKEN 1
@@ -461,6 +508,7 @@ static void *get_direct_memhandler(void *table, u_int addr,
   enum stub_type type, uintptr_t *addr_host);
 static void cop2_do_stall_check(struct compile_state *st, u_int op, int i,
   const struct regstat *i_regs, u_int reglist);
+static void address_generation(int i, const struct regstat *i_regs, signed char entry[]);
 static void do_store_smc_check(struct compile_state *st, int i,
   const struct regstat *i_regs, u_int reglist, int addr_hr);
 static void pass_args(int a0, int a1);
@@ -863,6 +911,9 @@ static int cycle_multiplier_active;
 
 static int CLOCK_ADJUST(int x)
 {
+#if defined(DRC_DBG) || defined(DRC_CMP_RUN)
+  return x * 2;
+#endif
   int m = cycle_multiplier_active;
   int s = (x >> 31) | 1;
   return (x * m + s * 50) / 100;
@@ -982,7 +1033,9 @@ static void mark_invalid_code(u_int vaddr, u_int len, char invalid)
       invalid_code[(i|j|0xa0000000u) >> 12] = invalid;
     }
   }
-  if (!invalid && vaddr + len > inv_code_start && vaddr <= inv_code_end)
+  // the no-code range may have been set through a different mirror
+  if (!invalid && pmmask(vaddr) + len > pmmask(inv_code_start)
+      && pmmask(vaddr) <= pmmask(inv_code_end))
     inv_code_start = inv_code_end = ~0;
 }
 
@@ -1020,6 +1073,8 @@ static void *try_restore_block(u_int vaddr, u_int start_page, u_int end_page)
       if (vaddr < block->start)
         break;
       if (!block->is_dirty || vaddr >= block->start + block->len)
+        continue;
+      if (block->flags & BLOCKF_NO_RESTORE)
         continue;
       for (i = 0; i < block->jump_in_cnt; i++)
         if (block->jump_in[i].vaddr == vaddr)
@@ -1165,6 +1220,33 @@ static signed char get_reg(const signed char regmap[], signed char r)
 }
 
 #endif
+
+// true if all HOST_REGS entries (including EXCLUDE_REG) are the same
+static int regmap_eq(const signed char a[], const signed char b[])
+{
+  typedef attr_aligned(1) attr_may_alias uintptr_t uptr_u;
+  const uptr_u *au = (const uptr_u *)a;
+  const uptr_u *bu = (const uptr_u *)b;
+  uintptr_t i, d = 0;
+  for (i = 0; i < HOST_REGS / sizeof(*au); i++)
+    d |= au[i] ^ bu[i];
+  i *= sizeof(*au);
+  for (; i < HOST_REGS; i++)
+    d |= (u_char)(a[i] ^ b[i]);
+  return d == 0;
+}
+
+// mask of host regs (except EXCLUDE_REG) that map the same mips reg in a and b
+static u_int regmap_eq_mask(const signed char a[], const signed char b[])
+{
+  u_int hr, m = 0;
+  for (hr = 0; hr < HOST_REGS; hr++)
+    m |= (u_int)(a[hr] == b[hr]) << hr;
+#if EXCLUDE_REG >= 0
+  m &= ~(1u << EXCLUDE_REG);
+#endif
+  return m;
+}
 
 // get reg suitable for writing
 static signed char get_reg_w(const signed char regmap[], signed char r)
@@ -1492,21 +1574,38 @@ static void alloc_all(struct regstat *cur,int i)
 
 #ifndef NDEBUG
 static int host_tempreg_in_use;
+#endif
 
+// HOST_TEMPREG is about to be overwritten. A load/store group holding it
+// loses it then, its remaining members are compiled normally (grp_dep())
+static void host_tempreg_clobbered(void)
+{
+  if (grp_tempreg_held) {
+    grp_tempreg_held = 0;
+    grp_tempreg_lost = 1;
+#ifndef NDEBUG
+    host_tempreg_in_use = 0;
+#endif
+  }
+}
+
+// every HOST_TEMPREG use must be within acquire/release (calls just
+// call host_tempreg_clobbered())
 static void host_tempreg_acquire(void)
 {
+  host_tempreg_clobbered();
+#ifndef NDEBUG
   assert(!host_tempreg_in_use);
   host_tempreg_in_use = 1;
+#endif
 }
 
 static void host_tempreg_release(void)
 {
+#ifndef NDEBUG
   host_tempreg_in_use = 0;
-}
-#else
-static void host_tempreg_acquire(void) {}
-static void host_tempreg_release(void) {}
 #endif
+}
 
 #ifdef ASSEM_PRINT
 #include "../psxhw.h"
@@ -1809,8 +1908,8 @@ static int invalidate_range(u_int start, u_int end,
   u_int end_m = pmmask(end - 1);
   u_int inv_start, inv_end;
   u_int blk_start_m, blk_end_m;
+  int hit = 0, unchanged = 0;
   u_int page;
-  int hit = 0;
 
   // additional area without code (to supplement invalid_code[]), [start, end)
   // avoids excessive ndrc_write_invalidate*() calls
@@ -1825,6 +1924,7 @@ static int invalidate_range(u_int start, u_int end,
       last_block = block;
       blk_end_m = pmmask(block->start + block->len);
       if (blk_end_m <= start_m) {
+        // sets inv_start-inv_end between live neighbor blocks
         inv_start = max(inv_start, blk_end_m);
         continue;
       }
@@ -1835,6 +1935,14 @@ static int invalidate_range(u_int start, u_int end,
       }
       if (!block->source) // "hack" block - leave it alone
         continue;
+      else {
+        u_int os = max(start_m, blk_start_m) - blk_start_m;
+        u_int oe = min(end_m + 1, blk_end_m) - blk_start_m;
+        if (!memcmp((u_char *)block->source + os, (u_char *)block->copy + os, oe - os)) {
+          unchanged = 1;
+          continue;
+        }
+      }
 
       hit++;
       invalidate_block(block);
@@ -1842,7 +1950,7 @@ static int invalidate_range(u_int start, u_int end,
     }
   }
 
-  if (!hit && last_block && last_block->source) {
+  if (!hit && !unchanged && last_block && last_block->source) {
     // could be some leftover unused block, uselessly trapping writes
     last_block->inv_near_misses++;
     if (last_block->inv_near_misses > 128) {
@@ -1856,7 +1964,10 @@ static int invalidate_range(u_int start, u_int end,
     mini_ht_clear();
   }
 
-  if (inv_start <= (start_m & ~0xfff) && inv_end >= (start_m | 0xfff))
+  if (unchanged)
+    // live code at the write location, further writes must be checked
+    inv_start = 1, inv_end = 0;
+  else if (inv_start <= (start_m & ~0xfff) && inv_end >= (start_m | 0xfff))
     // the whole page is empty now
     mark_invalid_code(start, 1, 1);
 
@@ -1892,15 +2003,16 @@ static void ndrc_write_invalidate_many(u_int start, u_int end)
 {
   // this check is done by the caller
   //if (inv_code_start<=addr&&addr<=inv_code_end) { rhits++; return; }
-  int ret = invalidate_range(start, end, &inv_code_start, &inv_code_end);
 #ifdef INV_DEBUG_W
   int invc = invalid_code[start >> 12];
+#endif
+  // the store is always done before do_store_smc_check()
+  int ret = invalidate_range(start, end, &inv_code_start, &inv_code_end);
+#ifdef INV_DEBUG_W
   u_int len = end - start;
-  if (ret)
-    printf("INV ADDR: %08x/%02x hit %d blocks\n", start, len, ret);
-  else
-    printf("INV ADDR: %08x/%02x miss, inv %08x-%08x invc %d->%d\n", start, len,
-      inv_code_start, inv_code_end, invc, invalid_code[start >> 12]);
+  printf("INV ADDR: %08x/%02x hit %d block(s), inv %08x-%08x, invc %d->%d, pc=%08x\n",
+    start, len, ret, inv_code_start, inv_code_end, invc, invalid_code[start >> 12],
+    psxRegs.pc);
   check_for_block_changes(start, end);
 #endif
   stat_inc(stat_inv_addr_calls);
@@ -1909,6 +2021,7 @@ static void ndrc_write_invalidate_many(u_int start, u_int end)
 
 void ndrc_write_invalidate_one(u_int addr)
 {
+  addr &= ~3;
   ndrc_write_invalidate_many(addr, addr + 4);
 }
 
@@ -1983,11 +2096,11 @@ void ndrc_patch_link(u_int vaddr, void *insn, void *stub, void *target)
   set_jump_target_far1(insn, target);
   ndrc_add_jump_out(vaddr, stub);
 
-#if defined(__aarch64__) || defined(NO_WRITE_EXEC)
-  // arm64: no syscall concerns, dyna_linker lacks stale detection
-  // w^x: have to do costly permission switching anyway
+  // This used to be skipped on arm32; doing so mostly works, however at least on
+  // Cortex-A53 there are rare crashes (can be easier reproduced by wiping
+  // the whole cache every frame). Perf hit is hardly measurable on real games.
   new_dyna_clear_cache(NDRC_WRITE_OFFSET(insn), NDRC_WRITE_OFFSET(insn_end));
-#endif
+
   //end_tcache_write(insn, insn_end, 1);
   mprotect_w_x(insn, insn_end, 1);
 }
@@ -2373,6 +2486,10 @@ static void load_alloc(struct compile_state *st, struct regstat *current, int i)
     alloc_cc_optional(current, i); // for exceptions
     need_temp = 1;
   }
+#ifdef NO_UNALIGNED_LDST
+  if (dops[i].opcode == OP_PSEUDO_LWLR)
+    need_temp = 1;
+#endif
   if(dops[i].rt1&&!((current->u>>dops[i].rt1)&1)) {
     alloc_reg(st,current,i,dops[i].rt1);
     assert(get_reg_w(current->regmap, dops[i].rt1)>=0);
@@ -2638,8 +2755,9 @@ static void wb_register(signed char r, const signed char regmap[], u_int dirty)
 
 static void wb_valid(signed char pre[],signed char entry[],u_int dirty_pre,u_int dirty,uint64_t u)
 {
-  //if(dirty_pre==dirty) return;
   int hr, r;
+  if (!(dirty_pre & ~dirty))
+    return;
   for (hr = 0; hr < HOST_REGS; hr++) {
     r = pre[hr];
     if (r < 1 || r > 33 || ((u >> r) & 1))
@@ -3146,6 +3264,21 @@ static int get_ro_reg(const struct regstat *i_regs, int host_tempreg_free)
   return r;
 }
 
+// can the scratchpad's host address be added with a single insn?
+// (else the access will go the slower stub path)
+static int scratchpad_fastpath_ok(void)
+{
+  uintptr_t h = (uintptr_t)psxRegs.ptrs.psxH;
+#if defined(__arm__)
+  u_int dummy;
+  return genimm(h, &dummy);
+#elif defined(__aarch64__)
+  return h < 0x1000000 && !(h & 0xfff);
+#else
+  return 0;
+#endif
+}
+
 static void *emit_fastpath_cmp_jump(struct compile_state *st, int i,
   const struct regstat *i_regs, int addr, int *offset_reg,
   int *addr_reg_override, int ccadj_)
@@ -3202,6 +3335,15 @@ static void *emit_fastpath_cmp_jump(struct compile_state *st, int i,
       host_tempreg_release();
       jaddr=out;
       emit_jc(0);
+    }
+    else if (scratchpad_fastpath_ok()) {
+      host_tempreg_acquire();
+      emit_xorimm(addr,0x1f800000,HOST_TEMPREG);
+      emit_cmpimm(HOST_TEMPREG,0x1000);
+      jaddr=out;
+      emit_jc(0);
+      emit_addimm_ptr(HOST_TEMPREG, (uintptr_t)psxRegs.ptrs.psxH, HOST_TEMPREG);
+      addr=*addr_reg_override=HOST_TEMPREG;
     }
     else {
       // do the usual RAM check, jump will go to the right handler
@@ -3337,6 +3479,69 @@ static void do_store_word(int a, int ofs, int rt, int offset_reg, int preseve_a)
     emit_addimm(a, -ofs, a);
 }
 
+#ifdef NO_UNALIGNED_LDST
+// lwl+lwr: (lo >> sh) | (hi << (32 - sh)), the 2nd shift is 32 (giving 0)
+// for aligned addresses. Reads 4 bytes past the needed ones in that case,
+// fine as both ram and scratchpad have slack in their host mappings.
+static void do_load_word_lr(int a, int rt, int offset_reg, int temp,
+  int c, u_int addr_const)
+{
+  int held = a == HOST_TEMPREG || offset_reg == HOST_TEMPREG;
+  int p = a, sh = (addr_const & 3) * 8;
+  assert(temp >= 0 && temp != a && temp != rt && temp != offset_reg);
+  if (c && sh == 0) {
+    do_load_word(a, rt, offset_reg);
+    return;
+  }
+  if (!held)
+    host_tempreg_acquire();
+  if (offset_reg >= 0)
+    emit_add(a, offset_reg, (p = HOST_TEMPREG));
+  if (c) {
+    emit_readword_indexed(4 - sh / 8, p, temp);
+    emit_readword_indexed(-sh / 8, p, rt);
+    emit_shrimm(rt, sh, rt);
+    emit_orrshl_imm(temp, 32 - sh, rt);
+  }
+  else {
+    emit_andimm(p, ~3, temp);
+    emit_andimm(p, 3, HOST_TEMPREG); // p is dead after this
+    emit_readword_indexed(0, temp, rt);
+    emit_readword_indexed(4, temp, temp);
+    emit_shlimm(HOST_TEMPREG, 3, HOST_TEMPREG);
+    emit_shr(rt, HOST_TEMPREG, rt);
+    emit_rsbimm(HOST_TEMPREG, 32, HOST_TEMPREG);
+    emit_orrshl_reg(temp, HOST_TEMPREG, rt);
+  }
+  if (!held)
+    host_tempreg_release();
+}
+
+// swl+swr: 4 byte writes, rotating rt and restoring it at the end
+static void do_store_word_lr(int a, int rt, int offset_reg)
+{
+  int held = a == HOST_TEMPREG || offset_reg == HOST_TEMPREG;
+  int p = a, k;
+  if (offset_reg >= 0 || a == rt) {
+    if (!held)
+      host_tempreg_acquire();
+    p = HOST_TEMPREG;
+    if (offset_reg >= 0)
+      emit_add(a, offset_reg, p);
+    else
+      emit_mov(a, p);
+  }
+  for (k = 0; k < 4; k++) {
+    if (k)
+      emit_rorimm(rt, 8, rt);
+    emit_writebyte_indexed(rt, k, p);
+  }
+  emit_rorimm(rt, 8, rt);
+  if (p == HOST_TEMPREG && !held)
+    host_tempreg_release();
+}
+#endif
+
 static void do_store_hword(int a, int ofs, int rt, int offset_reg, int preseve_a)
 {
   if (offset_reg < 0) {
@@ -3416,6 +3621,258 @@ static u_int resolve_const_io(int i, const struct regstat *i_regs, int *is_const
   return ~0;
 }
 
+// load/store groups (see grp_analyze())
+static void grp_end(void)
+{
+  host_tempreg_release();
+  grp_act_head = grp_act_end = -1;
+  grp_tempreg_held = grp_tempreg_lost = 0;
+}
+
+static int grp_dep(int i)
+{
+  if (!(grp_act_head >= 0 && grp_act_head < i && i <= grp_act_end && cinfo[i].grp_mem))
+    return 0;
+  if (grp_tempreg_lost) {
+    // something between the members needed HOST_TEMPREG,
+    // the remaining members are compiled normally
+    assem_debug("; grp ended early, HOST_TEMPREG clobbered\n");
+    grp_end();
+    return 0;
+  }
+  return 1;
+}
+
+static void grp_member_done(int i)
+{
+  if (i == grp_act_end)
+    grp_end();
+}
+
+// the group ended early after address_generation() chose HOST_TEMPREG
+static int grp_redo_agen(int i, const struct regstat *i_regs)
+{
+  if (cinfo[i].addr == HOST_TEMPREG && !grp_dep(i))
+    address_generation(i, i_regs, regs[i].regmap_entry);
+  return cinfo[i].addr;
+}
+
+static void grp_do_load(int op, int a, int ofs, int rt)
+{
+  switch (op) {
+  case 0x20: emit_movsbl_indexed(ofs, a, rt); break; // LB
+  case 0x21: emit_movswl_indexed(ofs, a, rt); break; // LH
+  case 0x23: emit_readword_indexed(ofs, a, rt); break; // LW
+  case OP_PSEUDO_LWLR: emit_readword_indexed(ofs, a, rt); break;
+  case 0x24: emit_movzbl_indexed(ofs, a, rt); break; // LBU
+  case 0x25: emit_movzwl_indexed(ofs, a, rt); break; // LHU
+  default: assert(0);
+  }
+}
+
+static void grp_do_store(int op, int a, int ofs, int rt)
+{
+  switch (op) {
+  case 0x28: emit_writebyte_indexed(rt, ofs, a); break; // SB
+  case 0x29: emit_writehword_indexed(rt, ofs, a); break; // SH
+  case 0x2B: emit_writeword_indexed(rt, ofs, a); break; // SW
+  case OP_PSEUDO_SWLR: emit_writeword_indexed(rt, ofs, a); break;
+  default: assert(0);
+  }
+}
+
+#if defined(__arm__) || defined(__aarch64__)
+#define HAVE_GRP 1
+
+static int grp_spad_ok(int lo, int hi)
+{
+  return hi - lo < 0x1000 && (psxRegs.ptrs.psxH == (void *)0x1f800000
+    || scratchpad_fastpath_ok());
+}
+
+// check that [a+lo, a+hi] is in the scratchpad and leave the host
+// address of a in t, returns the jump to take if not
+static void *grp_check_spad(int a, int lo, int hi, int t)
+{
+  void *jaddr;
+  emit_xorimm(a, 0x1f800000, t);
+  if (lo != 0)
+    emit_addimm(t, lo, t);
+#if defined(__aarch64__)
+  emit_cmpimm(t, 0x1000 - (hi - lo));
+  jaddr = out;
+  emit_jc(0);
+  if (psxRegs.ptrs.psxH == (void *)0x1f800000)
+    emit_mov(a, t);
+  else
+    emit_addimm_ptr(t, (uintptr_t)psxRegs.ptrs.psxH - lo, t);
+#else
+  emit_cmpimm(t, 0x1000);
+  if (hi != lo) {
+    emit_addimm(t, hi - lo, t);
+    emit_cmpimm_cond(COND_CC, t, 0x1000);
+  }
+  jaddr = out;
+  emit_jc(0);
+  {
+    // base from a, psxH itself is encodable (scratchpad_fastpath_ok())
+    u_int h = (uintptr_t)psxRegs.ptrs.psxH, d = h - 0x1f800000, dummy;
+    if (genimm(d, &dummy) || genimm(-d, &dummy) || d == 0)
+      emit_addimm(a, d, t);
+    else {
+      emit_xorimm(a, 0x1f800000, t);
+      emit_addimm(t, h, t);
+    }
+  }
+#endif
+  return jaddr;
+}
+
+// t = host address for RAM address (32bit) in r
+static void grp_ram_host(int ro, int r, int t)
+{
+  if (!ram_offset)
+    emit_mov(r, t);
+#if defined(__aarch64__)
+  else
+    emit_add64_uxtw(ro, r, t);
+#else
+  else
+    emit_add(r, ro, t);
+#endif
+}
+#endif // __arm__ || __aarch64__
+
+// reg for the head's own access (offset 0), not waiting for HOST_TEMPREG
+// if the host address is the psx one
+static int grp_head_reg(void)
+{
+  return grp_head_a >= 0 ? grp_head_a : HOST_TEMPREG;
+}
+
+// first access of a group: check the whole range and leave the host
+// address in HOST_TEMPREG for the following members
+static void *grp_head(struct compile_state *st, int i,
+  const struct regstat *i_regs, int a, int ccadj_)
+{
+#ifdef HAVE_GRP
+  int type, mr = dops[i].rs1, t = HOST_TEMPREG;
+  int lo = cinfo[i].grp.lo, hi = cinfo[i].grp.hi;
+  void *jaddr;
+  grp_head_ro = grp_head_a = -1;
+  if (!cinfo[i].grp_n || a == t)
+    return NULL;
+  // a wrong guess is handled in do_grpstub(), kuseg pointers too
+  if (((smrv_strong|smrv_weak)>>mr)&1)
+    type = get_ptr_mem_type(st, ndrc_smrv_regs[mr]);
+  else
+    type = get_ptr_mem_type(st, st->start);
+  if (type == MTYPE_8000) {
+    host_tempreg_acquire();
+    assem_debug("; grp %d ram check %d..%d\n", cinfo[i].grp_n, lo, hi);
+#if defined(__aarch64__)
+    {
+      // (a+hi)-0x80000000 in [D, RAM_SIZE), D >= hi-lo to have encodable
+      // immediates, rejects some valid addresses at the start of RAM
+      int D = (hi - lo + 4095) & ~4095;
+      emit_xorimm(a, 0x80000000, t);
+      if (hi != D)
+        emit_addimm(t, hi - D, t);
+      emit_cmpimm(t, RAM_SIZE - D);
+      jaddr = out;
+      emit_jc(0);
+    }
+#else
+    if (lo != 0) {
+      emit_addimm(a, lo, t);
+      emit_cmpimm(t, RAM_SIZE);
+    }
+    else
+      emit_cmpimm(a, RAM_SIZE);
+    if (hi != lo) {
+      emit_addimm(lo != 0 ? t : a, hi - lo, t);
+      emit_cmpimm_cond(COND_VS, t, RAM_SIZE);
+    }
+    jaddr = out;
+    emit_jno(0);
+#endif
+    if (ram_offset) {
+      // the head itself uses [ro, a] to not wait for t
+      grp_head_ro = get_ro_reg(i_regs, 0);
+    }
+    else
+      grp_head_a = a;
+    grp_ram_host(grp_head_ro, a, t);
+  }
+  else if (type == MTYPE_1F80 && grp_spad_ok(lo, hi)) {
+    host_tempreg_acquire();
+    assem_debug("; grp %d scratchpad check %d..%d\n", cinfo[i].grp_n, lo, hi);
+    jaddr = grp_check_spad(a, lo, hi, t);
+    if (psxRegs.ptrs.psxH == (void *)0x1f800000)
+      grp_head_a = a;
+  }
+  else
+    return NULL;
+  add_stub(GRPFAIL_STUB, jaddr, out, i, a, (uintptr_t)i_regs, ccadj_, cinfo[i].grp_n);
+  grp_act_head = i;
+  grp_act_end = i + cinfo[i].grp_n - 1;
+  grp_head_imm = cinfo[i].imm;
+  return jaddr;
+#else // if !HAVE_GRP
+  return NULL;
+#endif
+}
+
+// merged lwl+lwr through the memory handlers, as 2 aligned reads
+static u_int ndrc_read32_lwlr(struct psxRegisters *regs, u_int a)
+{
+  u_int sh = (a & 3) * 8, lo = psxMemRead32(regs, a & ~3);
+  if (sh == 0)
+    return lo;
+  return (lo >> sh) | (psxMemRead32(regs, (a & ~3) + 4) << (32 - sh));
+}
+
+// addr in host reg a, or the constant aconst if a < 0
+static void emit_lwlr_slow(int i, const struct regstat *i_regs, int a,
+  u_int aconst, int tl, int ccadj, u_int reglist)
+{
+  int cc = get_reg(i_regs->regmap, CCREG);
+  reglist &= ~(1u << tl);
+  save_regs(reglist);
+  if (a < 0)
+    emit_movimm(aconst, 1);
+  else if (a != 1)
+    emit_mov(a, 1);
+  if (cc < 0)
+    emit_loadreg(CCREG, cc = 2);
+  emit_addimm(cc, ccadj, 2);
+  emit_readword(&last_count, 0);
+  emit_add(0, 2, 2);
+  emit_writeword(2, &psxRegs.cycle);
+  emit_addimm_ptr(FP, (u_char *)&psxRegs - (u_char *)&dynarec_local, 0);
+  emit_far_call(ndrc_read32_lwlr);
+  if (tl != 0)
+    emit_mov(0, tl);
+  restore_regs(reglist);
+}
+
+static void do_lwlrstub(struct compile_state *st, int n)
+{
+  int i = stubs[n].a;
+  const struct regstat *i_regs = (void *)stubs[n].c;
+  int tl = get_reg_w(i_regs->regmap, dops[i].rt1);
+  literal_pool(96);
+  assem_debug("do_lwlrstub %x\n", st->start + i*4);
+  set_jump_target(stubs[n].addr, out);
+  if (tl < 0)
+    tl = get_reg_temp(i_regs->regmap);
+  emit_lwlr_slow(i, i_regs, stubs[n].b, 0, tl, stubs[n].d, stubs[n].e);
+  emit_jmp(stubs[n].retaddr);
+}
+
+static void emit_swlr_slow(struct compile_state *st, int i,
+  const struct regstat *i_regs, int addr, int ccadj, u_int reglist);
+
 static void load_assemble(struct compile_state *st, int i,
   const struct regstat *i_regs, int ccadj_)
 {
@@ -3444,6 +3901,28 @@ static void load_assemble(struct compile_state *st, int i,
     return;
   is_dummy = dops[i].rt1 == 0 || tl != get_reg_w(i_regs->regmap, dops[i].rt1);
   reglist &= ~(1 << tl);
+  addr_hr = grp_redo_agen(i, i_regs);
+  if (grp_dep(i)) {
+    assert(!is_dummy);
+    grp_do_load(dops[i].opcode, HOST_TEMPREG, cinfo[i].imm - grp_head_imm, tl);
+    grp_member_done(i);
+    return;
+  }
+  if (!c && !inline_slow_io && !is_dummy && grp_head(st, i, i_regs, addr_hr, ccadj_)) {
+    if (grp_head_ro >= 0)
+      switch (dops[i].opcode) {
+      case 0x20: do_load_sbyte(addr_hr, tl, grp_head_ro); break;
+      case 0x21: do_load_shword(addr_hr, tl, grp_head_ro); break;
+      case 0x23: case OP_PSEUDO_LWLR: do_load_word(addr_hr, tl, grp_head_ro); break;
+      case 0x24: do_load_byte(addr_hr, tl, grp_head_ro); break;
+      case 0x25: do_load_hword(addr_hr, tl, grp_head_ro); break;
+      }
+    else
+      grp_do_load(dops[i].opcode, grp_head_reg(), 0, tl);
+    stubs[stubcount-1].retaddr = out; // see do_grpstub
+    grp_tempreg_held = 1;
+    return;
+  }
   if (!c && !inline_slow_io) {
     addr_hr_io = addr_hr;
     jaddr = emit_fastpath_cmp_jump(st, i, i_regs, addr_hr,
@@ -3480,6 +3959,16 @@ static void load_assemble(struct compile_state *st, int i,
     if (addr_hr_io >= 0 && !is_dummy)
       do_load_hword(addr_hr_io, tl, offset_reg);
     break;
+  case OP_PSEUDO_LWLR: // lwl+lwr, unaligned ldr
+    type = LOADWU_STUB;
+    if (addr_hr_io >= 0 && !is_dummy)
+#ifdef NO_UNALIGNED_LDST
+      do_load_word_lr(addr_hr_io, tl, offset_reg,
+        get_reg_temp(i_regs->regmap), c, saddr_const);
+#else
+      do_load_word(addr_hr_io, tl, offset_reg);
+#endif
+    break;
   default:
     assert(0);
   }
@@ -3487,6 +3976,13 @@ static void load_assemble(struct compile_state *st, int i,
     host_tempreg_release();
   if (jaddr)
     add_stub_r(type, jaddr, out, i, addr_hr, i_regs, ccadj_,reglist);
+  if (type == LOADWU_STUB) {
+    if (inline_slow_io)
+      emit_lwlr_slow(i, i_regs, addr_hr, 0, tl, ccadj_, reglist);
+    else if (addr_hr_io < 0)
+      emit_lwlr_slow(i, i_regs, -1, saddr_const, tl, ccadj_, reglist);
+    return;
+  }
   if (inline_slow_io)
     do_read_slow(st, i, i_regs, type, NULL, addr_hr, ccadj_, reglist);
   else if (addr_hr_io < 0)
@@ -3581,14 +4077,20 @@ static void do_invstub(struct compile_state *st, int n)
   int ofs_start = stubs[n].c;
   int ofs_end = stubs[n].d;
   int len = ofs_end - ofs_start;
+  u_int pc = st->start + stubs[n].e*4;
   u_int rightr = 0;
 
-  literal_pool(20);
-  assem_debug("do_invstub %x\n", st->start + stubs[n].e*4);
+  literal_pool(64);
+  assem_debug("do_invstub %x\n", pc);
   set_jump_target(stubs[n].addr, out);
   save_regs(reglist);
   if (addrr != 0 || ofs_start != 0)
     emit_addimm(addrr, ofs_start, 0);
+#ifdef INV_DEBUG_W
+  emit_movimm(pc, 2);
+  emit_writeword(2, &psxRegs.pc);
+#endif
+  (void)pc;
   emit_readword(&inv_code_start, 2);
   emit_readword(&inv_code_end, 3);
   if (len != 0)
@@ -3619,19 +4121,22 @@ static void do_store_smc_check(struct compile_state *st, int i,
   if (dops[i].rs1 == 29)
     return;
 
-  int j, imm_maxdiff = 32, imm_min = cinfo[i].imm, imm_max = cinfo[i].imm, count = 1;
-  if (i < st->slen - 1 && dops[i+1].is_store && dops[i+1].rs1 == dops[i].rs1
-      && abs(cinfo[i+1].imm - cinfo[i].imm) <= imm_maxdiff)
+  int j, k, n = i + 1 + is_pseudo_lr(i), imm_maxdiff = 32, count = 1;
+  int imm_min = cinfo[i].imm, imm_max = cinfo[i].imm + is_pseudo_lr(i) * 3;
+  if (n < st->slen && dops[n].is_store && dops[n].rs1 == dops[i].rs1
+      && abs(cinfo[n].imm - cinfo[i].imm) <= imm_maxdiff)
     return;
-  for (j = i - 1; j >= 0; j--) {
+  for (j = i - 1, k = i; j >= 0; k = j--) {
+    if (j > 0 && is_pseudo_lr(j - 1))
+      j--; // skip the merged away half
     if (!dops[j].is_store || dops[j].rs1 != dops[i].rs1
-        || abs(cinfo[j].imm - cinfo[j+1].imm) > imm_maxdiff)
+        || abs(cinfo[j].imm - cinfo[k].imm) > imm_maxdiff)
       break;
     count++;
     if (imm_min > cinfo[j].imm)
       imm_min = cinfo[j].imm;
-    if (imm_max < cinfo[j].imm)
-      imm_max = cinfo[j].imm;
+    if (imm_max < cinfo[j].imm + is_pseudo_lr(j) * 3)
+      imm_max = cinfo[j].imm + is_pseudo_lr(j) * 3;
   }
 #if defined(HOST_IMM8)
   int ir = get_reg(i_regs->regmap, INVCP);
@@ -3644,7 +4149,7 @@ static void do_store_smc_check(struct compile_state *st, int i,
 #endif
   (void)count;
 #ifdef INVALIDATE_USE_COND_CALL
-  if (count == 1) {
+  if (count == 1 && !is_pseudo_lr(i)) { // pseudo: may span 2 words
     emit_cmpimm(HOST_TEMPREG, 1);
     emit_callne(invalidate_addr_reg[addr_hr]);
     host_tempreg_release();
@@ -3676,7 +4181,29 @@ static void store_assemble(struct compile_state *st, int i,
   assert(tl>=0);
   assert(addr_hr >= 0);
   if(i_regs->regmap[HOST_CCREG]==CCREG) reglist&=~(1<<HOST_CCREG);
+  addr_hr = grp_redo_agen(i, i_regs);
   reglist |= 1u << addr_hr;
+  if (grp_dep(i)) {
+    grp_do_store(dops[i].opcode, HOST_TEMPREG, cinfo[i].imm - grp_head_imm, tl);
+    grp_member_done(i);
+    if (cinfo[i].grp_addr)
+      do_store_smc_check(st, i, i_regs, reglist, addr_hr);
+    return;
+  }
+  if (!c && !inline_slow_io && grp_head(st, i, i_regs, addr_hr, ccadj_)) {
+    if (grp_head_ro >= 0)
+      switch (dops[i].opcode) {
+      case 0x28: emit_strb_dualindexed(grp_head_ro, addr_hr, tl); break;
+      case 0x29: emit_strh_dualindexed(grp_head_ro, addr_hr, tl); break;
+      case 0x2B: case OP_PSEUDO_SWLR:
+        emit_str_dualindexed(grp_head_ro, addr_hr, tl); break;
+      }
+    else
+      grp_do_store(dops[i].opcode, grp_head_reg(), 0, tl);
+    stubs[stubcount-1].retaddr = out; // see do_grpstub
+    grp_tempreg_held = 1;
+    return;
+  }
   if (inline_slow_io)
     /* no direct write */;
   else if (!c) {
@@ -3706,21 +4233,42 @@ static void store_assemble(struct compile_state *st, int i,
     if (addr_hr_io >= 0)
       do_store_word(addr_hr_io, 0, tl, offset_reg, 1);
     break;
+  case OP_PSEUDO_SWLR: // swl+swr, unaligned str
+    type = STORELR_STUB;
+    if (addr_hr_io >= 0)
+#ifdef NO_UNALIGNED_LDST
+      do_store_word_lr(addr_hr_io, tl, offset_reg);
+#else
+      do_store_word(addr_hr_io, 0, tl, offset_reg, 1);
+#endif
+    break;
   default:
     assert(0);
   }
   if (addr_hr_io == HOST_TEMPREG || offset_reg == HOST_TEMPREG)
     host_tempreg_release();
+  if (type == STORELR_STUB) {
+    if (jaddr)
+      add_stub_r(type, jaddr, out, i, addr_hr, i_regs, ccadj_, reglist);
+    else if (inline_slow_io || (c && !ram80x_io))
+      emit_swlr_slow(st, i, i_regs, addr_hr, ccadj_, reglist);
+    if (!c || is_ram_addr(saddr_const))
+      do_store_smc_check(st, i, i_regs, reglist, addr_hr);
+    return;
+  }
   if (jaddr)
     add_stub_r(type, jaddr, out, i, addr_hr, i_regs, ccadj_, reglist);
   else if (inline_slow_io)
     do_write_slow(st, i, i_regs, type, NULL, addr_hr, ccadj_, reglist, 1);
 
   if (!inline_slow_io) {
+    if (c && !ram80x_io) {
+      // the smc check must come after the write (invalidate_range() compares
+      // the written data), relies on inline_writestub() preserving addr_hr
+      inline_writestub(type, i, saddr_const, i_regs->regmap, dops[i].rs2, ccadj_, reglist);
+    }
     if (!c || is_ram_addr(saddr_const))
       do_store_smc_check(st, i, i_regs, reglist, addr_hr);
-    if (c && !ram80x_io)
-      inline_writestub(type, i, saddr_const, i_regs->regmap, dops[i].rs2, ccadj_, reglist);
   }
   // basic current block modification detection...
   // not looking back as that should be in mips cache already
@@ -3746,6 +4294,7 @@ static void storelr_assemble(struct compile_state *st, int i,
   const struct regstat *i_regs, int ccadj_)
 {
   int addr = cinfo[i].addr;
+  int a; // addr, or a fastpath override
   int s,tl;
   int offset;
   void *jaddr=0;
@@ -3768,10 +4317,9 @@ static void storelr_assemble(struct compile_state *st, int i,
   assert(tl>=0);
   assert(addr >= 0);
   reglist |= 1u << addr;
+  a = addr;
   if(!c) {
-    emit_cmpimm(addr, RAM_SIZE);
-    jaddr=out;
-    emit_jno(0);
+    jaddr = emit_fastpath_cmp_jump(st, i, i_regs, addr, &offset_reg, &a, ccadj_);
   }
   else
   {
@@ -3779,26 +4327,26 @@ static void storelr_assemble(struct compile_state *st, int i,
       jaddr=out;
       emit_jmp(0);
     }
+    if (ram_offset)
+      offset_reg = get_ro_reg(i_regs, 0);
   }
-  if (ram_offset)
-    offset_reg = get_ro_reg(i_regs, 0);
 
-  emit_testimm(addr,2);
+  emit_testimm(a,2);
   case23=out;
   emit_jne(0);
-  emit_testimm(addr,1);
+  emit_testimm(a,1);
   case1=out;
   emit_jne(0);
   // 0
   if (dops[i].opcode == 0x2A) { // SWL
     // Write msb into least significant byte
     if (dops[i].rs2) emit_rorimm(tl, 24, tl);
-    do_store_byte(addr, tl, offset_reg);
+    do_store_byte(a, tl, offset_reg);
     if (dops[i].rs2) emit_rorimm(tl, 8, tl);
   }
   else if (dops[i].opcode == 0x2E) { // SWR
     // Write entire word
-    do_store_word(addr, 0, tl, offset_reg, 1);
+    do_store_word(a, 0, tl, offset_reg, 1);
   }
   done0 = out;
   emit_jmp(0);
@@ -3807,50 +4355,50 @@ static void storelr_assemble(struct compile_state *st, int i,
   if (dops[i].opcode == 0x2A) { // SWL
     // Write two msb into two least significant bytes
     if (dops[i].rs2) emit_rorimm(tl, 16, tl);
-    do_store_hword(addr, -1, tl, offset_reg, 1);
+    do_store_hword(a, -1, tl, offset_reg, 1);
     if (dops[i].rs2) emit_rorimm(tl, 16, tl);
   }
   else if (dops[i].opcode == 0x2E) { // SWR
     // Write 3 lsb into three most significant bytes
-    do_store_byte(addr, tl, offset_reg);
+    do_store_byte(a, tl, offset_reg);
     if (dops[i].rs2) emit_rorimm(tl, 8, tl);
-    do_store_hword(addr, 1, tl, offset_reg, 1);
+    do_store_hword(a, 1, tl, offset_reg, 1);
     if (dops[i].rs2) emit_rorimm(tl, 24, tl);
   }
   done1=out;
   emit_jmp(0);
   // 2,3
   set_jump_target(case23, out);
-  emit_testimm(addr,1);
+  emit_testimm(a,1);
   case3 = out;
   emit_jne(0);
   // 2
   if (dops[i].opcode==0x2A) { // SWL
     // Write 3 msb into three least significant bytes
     if (dops[i].rs2) emit_rorimm(tl, 8, tl);
-    do_store_hword(addr, -2, tl, offset_reg, 1);
+    do_store_hword(a, -2, tl, offset_reg, 1);
     if (dops[i].rs2) emit_rorimm(tl, 16, tl);
-    do_store_byte(addr, tl, offset_reg);
+    do_store_byte(a, tl, offset_reg);
     if (dops[i].rs2) emit_rorimm(tl, 8, tl);
   }
   else if (dops[i].opcode == 0x2E) { // SWR
     // Write two lsb into two most significant bytes
-    do_store_hword(addr, 0, tl, offset_reg, 1);
+    do_store_hword(a, 0, tl, offset_reg, 1);
   }
   done2 = out;
   emit_jmp(0);
   // 3
   set_jump_target(case3, out);
   if (dops[i].opcode == 0x2A) { // SWL
-    do_store_word(addr, -3, tl, offset_reg, 1);
+    do_store_word(a, -3, tl, offset_reg, 1);
   }
   else if (dops[i].opcode == 0x2E) { // SWR
-    do_store_byte(addr, tl, offset_reg);
+    do_store_byte(a, tl, offset_reg);
   }
   set_jump_target(done0, out);
   set_jump_target(done1, out);
   set_jump_target(done2, out);
-  if (offset_reg == HOST_TEMPREG)
+  if (offset_reg == HOST_TEMPREG || a == HOST_TEMPREG)
     host_tempreg_release();
   if (!c || !ram80x_io)
     add_stub_r(STORELR_STUB,jaddr,out,i,addr,i_regs,ccadj_,reglist);
@@ -3986,7 +4534,7 @@ static void cop2_do_stall_check(struct compile_state *st, u_int op, int i,
     return;
   if (get_reg(i_regs->regmap, CCREG) != HOST_CCREG) {
     // happens occasionally... cc evicted? Don't bother then
-    //printf("no cc %08x\n", st->start + i*4);
+    drc_unhandled("%s: fail %08x (block %08x)\n", __func__, st->start + i*4, st->start);
     return;
   }
   if (!dops[i].bt) {
@@ -4008,6 +4556,15 @@ static void cop2_do_stall_check(struct compile_state *st, u_int op, int i,
     // unknown stall, do the expensive runtime check
     assem_debug("; cop2_do_stall_check\n");
     // busy - (cc + adj) -> busy - adj - cc
+#if defined(__arm__)
+    // no HOST_TEMPREG here, may hold a load/store group's base (grp_head())
+    // busy - adj - cc < 44 ? cc += busy - adj - cc
+    emit_readword(&psxRegs.gteBusyCycle, rtmp);
+    emit_addimm(rtmp, -cinfo[i].ccadj, rtmp);
+    emit_sub(rtmp, HOST_CCREG, rtmp);
+    emit_cmpimm(rtmp, 44);
+    emit_add_cond(COND_CC, HOST_CCREG, rtmp, HOST_CCREG);
+#else
     host_tempreg_acquire();
     emit_readword(&psxRegs.gteBusyCycle, rtmp);
     emit_addimm(rtmp, -cinfo[i].ccadj, rtmp);
@@ -4016,6 +4573,7 @@ static void cop2_do_stall_check(struct compile_state *st, u_int op, int i,
     emit_cmovb_reg(rtmp, HOST_CCREG);
     //emit_log_gte_stall(i, 0, reglist);
     host_tempreg_release();
+#endif
   }
   else if (stall > 0) {
     //emit_log_gte_stall(i, stall, reglist);
@@ -4074,6 +4632,7 @@ static void multdiv_prepare_stall(struct compile_state *st, int i,
     return;
   if (get_reg(i_regs->regmap, CCREG) != HOST_CCREG) {
     // happens occasionally... cc evicted? Don't bother then
+    drc_unhandled("%s: fail %08x (block %08x)\n", __func__, st->start + i*4, st->start);
     return;
   }
   for (j = i + 1; j < st->slen; j++) {
@@ -4100,7 +4659,8 @@ static void multdiv_prepare_stall(struct compile_state *st, int i,
   host_tempreg_release();
 }
 
-static void multdiv_do_stall(int i, const struct regstat *i_regs)
+static void multdiv_do_stall(const struct compile_state *st, int i,
+  const struct regstat *i_regs)
 {
   int j, known_cycles = 0;
   u_int reglist = get_host_reglist(i_regs->regmap);
@@ -4111,7 +4671,7 @@ static void multdiv_do_stall(int i, const struct regstat *i_regs)
     return;
   if (get_reg(i_regs->regmap, CCREG) != HOST_CCREG || rtmp < 0) {
     // happens occasionally... cc evicted? Don't bother then
-    //printf("no cc/rtmp %08x\n", start + i*4);
+    drc_unhandled("%s: fail %08x (block %08x)\n", __func__, st->start + i*4, st->start);
     return;
   }
   if (!dops[i].bt) {
@@ -4135,6 +4695,15 @@ static void multdiv_do_stall(int i, const struct regstat *i_regs)
     return;
   }
   assem_debug("; muldiv stall unresolved\n");
+#if defined(__arm__)
+  // no HOST_TEMPREG, see cop2_do_stall_check()
+  emit_readword(&psxRegs.muldivBusyCycle, rtmp);
+  emit_addimm(rtmp, -cinfo[i].ccadj, rtmp);
+  emit_sub(rtmp, HOST_CCREG, rtmp);
+  emit_cmpimm(rtmp, 37);
+  emit_add_cond(COND_CC, HOST_CCREG, rtmp, HOST_CCREG);
+  return;
+#endif
   host_tempreg_acquire();
   emit_readword(&psxRegs.muldivBusyCycle, rtmp);
   emit_addimm(rtmp, -cinfo[i].ccadj, rtmp);
@@ -4273,6 +4842,30 @@ static void c2ls_assemble(struct compile_state *st, int i,
   else
     type=LOADW_STUB;
 
+  ar = grp_redo_agen(i, i_regs);
+  if (dops[i].opcode == 0x3a) // SWC2
+    reglist |= 1 << ar;
+  int member = grp_dep(i);
+  if (member || (!c && grp_head(st, i, i_regs, ar, ccadj_))) {
+    int ofs = member ? offset - grp_head_imm : 0;
+    int base = member ? HOST_TEMPREG : grp_head_reg();
+    if (dops[i].opcode == 0x3a) // SWC2
+      emit_writeword_indexed(tl, ofs, base);
+    else
+      emit_readword_indexed(ofs, base, tl);
+    if (member) {
+      grp_member_done(i);
+      if (cinfo[i].grp_addr)
+        do_store_smc_check(st, i, i_regs, reglist, ar);
+    }
+    else {
+      stubs[stubcount-1].retaddr = out; // see do_grpstub
+      grp_tempreg_held = 1;
+    }
+    if (dops[i].opcode == 0x32) // LWC2, copr that needs no temp, see grp_member_ok()
+      cop2_put_dreg(copr, tl, -1);
+    return;
+  }
   if (c && !ram80x_io) {
     jaddr2=out;
     emit_jmp(0); // inline_readstub/inline_writestub?
@@ -4380,7 +4973,7 @@ static void do_readstub(struct compile_state *st, int n)
   const struct regstat *i_regs = (void *)stubs[n].c;
   int adj = (int)stubs[n].d;
   u_int reglist = stubs[n].e;
-  literal_pool(256);
+  literal_pool(128);
   assem_debug("do_readstub %x\n", st->start + i*4);
   set_jump_target(stubs[n].addr, out);
   do_read_slow(st, i, i_regs, stubs[n].type, stubs[n].retaddr, rs, adj, reglist);
@@ -4393,10 +4986,40 @@ static void do_writestub(struct compile_state *st, int n)
   struct regstat *i_regs = (struct regstat *)stubs[n].c;
   int adj = stubs[n].d;
   u_int reglist = stubs[n].e;
-  literal_pool(256);
+  literal_pool(128);
   assem_debug("do_writestub %x\n", st->start + i*4);
   set_jump_target(stubs[n].addr, out);
   do_write_slow(st, i, i_regs, stubs[n].type, stubs[n].retaddr, rs, adj, reglist, 0);
+}
+
+// merged swl+swr: call the swl and swr handlers in the original order
+static void emit_swlr_slow(struct compile_state *st, int i,
+  const struct regstat *i_regs, int addr, int ccadj, u_int reglist)
+{
+  int rt = get_reg(i_regs->regmap, dops[i].rs2);
+  int cc = get_reg(i_regs->regmap, CCREG);
+  int k;
+  assert(rt >= 0 && addr >= 0);
+  reglist |= (1u << addr) | (1u << rt); // also reloaded for the 2nd call
+  save_regs(reglist);
+  for (k = 0; k < 2; k++) {
+    int swl = k == !cinfo[i].ls_swl_first;
+    if (k && ((1u << addr) | (1u << rt)) & CALLER_SAVE_REGS)
+      restore_regs(reglist); // the args got clobbered, the save area is intact
+    pass_args(addr, rt);
+    if (swl)
+      emit_addimm(0, 3, 0);
+    if (cc < 0)
+      emit_loadreg(CCREG, 2);
+    emit_addimm(cc < 0 ? 2 : cc, ccadj + 1, 2);
+    emit_movimm(st->start + (i + k) * 4, 3);
+    emit_writeword(3, &psxRegs.pc);
+    emit_far_call(swl ? jump_handle_swl : jump_handle_swr);
+    emit_addimm(0, -(ccadj + 1), cc < 0 ? 2 : cc);
+    if (cc < 0)
+      emit_storereg(CCREG, 2);
+  }
+  restore_regs(reglist);
 }
 
 static void do_unalignedwritestub(struct compile_state *st, int n)
@@ -4408,6 +5031,14 @@ static void do_unalignedwritestub(struct compile_state *st, int n)
   signed char *i_regmap=i_regs->regmap;
   int temp2=get_reg(i_regmap,FTEMP);
   int rt;
+  if (dops[i].opcode == OP_PSEUDO_SWLR) {
+    literal_pool(160);
+    assem_debug("do_unalignedwritestub %x\n", st->start + i*4);
+    set_jump_target(stubs[n].addr, out);
+    emit_swlr_slow(st, i, i_regs, addr, stubs[n].d, stubs[n].e);
+    emit_jmp(stubs[n].retaddr);
+    return;
+  }
   rt=get_reg(i_regmap,dops[i].rs2);
   assert(rt>=0);
   assert(addr>=0);
@@ -4415,7 +5046,7 @@ static void do_unalignedwritestub(struct compile_state *st, int n)
   reglist|=(1<<addr);
   reglist&=~(1<<temp2);
 
-  literal_pool(256);
+  literal_pool(96);
   assem_debug("do_unalignedwritestub %x\n",st->start + i*4);
   set_jump_target(stubs[n].addr, out);
 
@@ -4441,11 +5072,118 @@ static void do_overflowstub(struct compile_state *st, int n)
   int i = stubs[n].a;
   struct regstat *i_regs = (struct regstat *)stubs[n].c;
   int ccadj = stubs[n].d;
-  literal_pool(24);
+  literal_pool(128);
   assem_debug("do_overflowstub %x\n", st->start + i*4);
   set_jump_target(stubs[n].addr, out);
   wb_dirtys(regs[i].regmap, regs[i].dirty);
   exception_assemble(st, i, i_regs, ccadj);
+}
+
+void ndrc_grp_fail(u_int vaddr, u_int start);
+
+static void grp_stub_access(int i, int t, int rt)
+{
+  if (dops[i].opcode == 0x3a) // SWC2
+    emit_writeword_indexed(rt, 0, t);
+  else if (dops[i].opcode == 0x32) // LWC2
+    emit_readword_indexed(0, t, rt);
+  else if (dops[i].itype == LOAD)
+    grp_do_load(dops[i].opcode, t, 0, rt);
+  else
+    grp_do_store(dops[i].opcode, t, 0, rt);
+}
+
+// a group range check failed: if the address is in another fast region,
+// redo the head's access and continue. Else write back, drop the block, so
+// that it gets recompiled without groups, and continue at the failed insn
+static void do_grpstub(struct compile_state *st, int n)
+{
+  int i = stubs[n].a;
+  const struct regstat *i_regs = (void *)stubs[n].c;
+  int ccadj = stubs[n].d;
+  u_int dirty = i_regs->dirty;
+  int cc;
+  literal_pool(384); // recovery + fail path with all regs dirty
+  assem_debug("do_grpstub %x\n", st->start + i*4);
+  set_jump_target(stubs[n].addr, out);
+#ifdef HAVE_GRP
+  {
+    // the pointer may just be in another fast region than predicted (RAM
+    // through any segment, or the scratchpad): redo the head's access
+    // through HOST_TEMPREG and continue in the fast path
+    int a = stubs[n].b, t = HOST_TEMPREG, lo = cinfo[i].grp.lo, hi = cinfo[i].grp.hi;
+    int ro = get_reg(i_regs->regmap, ROREG);
+    int rt = dops[i].itype == C2LS ? get_reg(i_regs->regmap, FTEMP)
+           : dops[i].itype == LOAD ? get_reg_w(i_regs->regmap, dops[i].rt1)
+           : get_reg(i_regs->regmap, dops[i].rs2);
+    void *jnext;
+    assert(rt >= 0);
+    if (!ram_offset || ro >= 0) {
+      emit_addimm(a, lo, t);
+      emit_andimm(t, 0x1fffffff, t);
+#if defined(__aarch64__)
+      if (hi != lo)
+        emit_addimm(t, hi - lo, t);
+      emit_cmpimm(t, RAM_SIZE);
+      jnext = out;
+      emit_jc(0);
+      emit_xorimm(t, 0x80000000, t);
+      if (hi != 0)
+        emit_addimm(t, -hi, t);
+#else
+      emit_cmpimm(t, RAM_SIZE);
+      if (hi != lo) {
+        emit_addimm(t, hi - lo, t);
+        emit_cmpimm_cond(COND_CC, t, RAM_SIZE);
+      }
+      jnext = out;
+      emit_jc(0);
+      emit_addimm(t, 0x80000000 - hi, t);
+#endif
+      grp_ram_host(ro, t, t);
+      grp_stub_access(i, t, rt);
+      emit_jmp(stubs[n].retaddr);
+      set_jump_target(jnext, out);
+    }
+    if (grp_spad_ok(lo, hi)) {
+      jnext = grp_check_spad(a, lo, hi, t);
+      grp_stub_access(i, t, rt);
+      emit_jmp(stubs[n].retaddr);
+      set_jump_target(jnext, out);
+    }
+  }
+#endif
+  if (dops[i].itype == LOAD) {
+    // the target (also used for agen) isn't loaded yet
+    int tl = get_reg_w(i_regs->regmap, dops[i].rt1);
+    if (tl >= 0 && dops[i].rt1 != dops[i].rs1)
+      dirty &= ~(1u << tl);
+    else if (tl >= 0) {
+      // 'lw r2, imm(r2)': the base must survive, but agen may have changed it
+      dirty &= ~(1u << tl);
+      if ((i_regs->wasdirty >> tl) & 1) {
+        if ((i_regs->wasconst >> tl) & 1)
+          emit_movimm(constmap[i][tl], tl);
+        else if (cinfo[i].addr == tl && cinfo[i].imm != 0)
+          emit_addimm(tl, -cinfo[i].imm, tl);
+        emit_storereg(dops[i].rt1, tl);
+      }
+    }
+  }
+  load_all_consts(i_regs->regmap, dirty, i);
+  wb_dirtys(i_regs->regmap, dirty);
+  cc = get_reg(i_regs->regmap, CCREG);
+  if (cc < 0)
+    emit_loadreg(CCREG, cc = 2);
+  emit_addimm(cc, ccadj, 2);
+  emit_readword(&last_count, 1);
+  emit_add(1, 2, 2);
+  emit_writeword(2, &psxRegs.cycle);
+  emit_movimm(st->start + i*4, 0);
+  emit_writeword(0, &psxRegs.pc);
+  emit_movimm(st->start, 1);
+  emit_far_call(ndrc_grp_fail);
+  emit_far_jump(jump_to_new_pc);
 }
 
 static void do_alignmentstub(struct compile_state *st, int n)
@@ -4456,7 +5194,7 @@ static void do_alignmentstub(struct compile_state *st, int n)
   int is_store = dops[i].itype == STORE || dops[i].opcode == 0x3A; // SWC2
   int cause = (dops[i].opcode & 3) << 28;
   cause |= is_store ? (R3000E_AdES << 2) : (R3000E_AdEL << 2);
-  literal_pool(24);
+  literal_pool(128);
   assem_debug("do_alignmentstub %x\n", st->start + i*4);
   set_jump_target(stubs[n].addr, out);
   wb_dirtys(regs[i].regmap, regs[i].dirty);
@@ -4474,7 +5212,8 @@ void multdiv_assemble(int i,struct regstat *i_regs)
 }
 #endif
 
-static void mov_assemble(int i, const struct regstat *i_regs)
+static void mov_assemble(const struct compile_state *st, int i,
+  const struct regstat *i_regs)
 {
   //if(dops[i].opcode2==0x10||dops[i].opcode2==0x12) { // MFHI/MFLO
   //if(dops[i].opcode2==0x11||dops[i].opcode2==0x13) { // MTHI/MTLO
@@ -4489,7 +5228,7 @@ static void mov_assemble(int i, const struct regstat *i_regs)
     }
   }
   if (dops[i].rs1 == HIREG || dops[i].rs1 == LOREG) // MFHI/MFLO
-    multdiv_do_stall(i, i_regs);
+    multdiv_do_stall(st, i, i_regs);
 }
 
 // call interpreter, exception handler, things that change pc/regs/cycles ...
@@ -4557,6 +5296,13 @@ static void intcall_assemble(struct compile_state *st, int i,
   call_c_cpu_handler(st, i, i_regs, ccadj_, st->start + i*4, 1, execI);
 }
 
+// kseg ram or scratchpad, unlikely to be anything but a pointer
+static int is_likely_base(u_int a)
+{
+  return (a & 0xdf800000) == 0x80000000
+    || (a >> 10) == (0x1f800000 >> 10);
+}
+
 static void speculate_mov(int rs,int rt)
 {
   if (rt != 0) {
@@ -4585,6 +5331,27 @@ static void speculate_register_values(struct compile_state *st, int i)
   smrv_weak=smrv_weak_next;
   switch(dops[i].itype) {
     case ALU:
+      if ((dops[i].opcode2 == 0x20 || dops[i].opcode2 == 0x21 // ADD, ADDU
+           || dops[i].opcode2 == 0x25) // OR
+          && dops[i].rs1 && dops[i].rs2 && dops[i].rt1
+          && ((smrv_strong | smrv_weak) >> dops[i].rs1 & 1)
+          && ((smrv_strong | smrv_weak) >> dops[i].rs2 & 1)) {
+        // base + index, like a scratchpad array: take the sum if it
+        // looks like a pointer, else just guess one of the operands
+        u_int v1 = ndrc_smrv_regs[dops[i].rs1], v2 = ndrc_smrv_regs[dops[i].rs2];
+        u_int v = dops[i].opcode2 == 0x25 ? v1 | v2 : v1 + v2;
+        if (is_likely_base(v) && ((is_likely_base(v1) && v2 < 0x200000)
+                                  || (is_likely_base(v2) && v1 < 0x200000))) {
+          if ((smrv_strong >> dops[i].rs1) & (smrv_strong >> dops[i].rs2) & 1)
+            smrv_strong_next |= 1u << dops[i].rt1;
+          else {
+            smrv_strong_next &= ~(1u << dops[i].rt1);
+            smrv_weak_next |= 1u << dops[i].rt1;
+          }
+          ndrc_smrv_regs[dops[i].rt1] = v;
+          break;
+        }
+      }
       if     ((smrv_strong>>dops[i].rs1)&1) speculate_mov(dops[i].rs1,dops[i].rt1);
       else if((smrv_strong>>dops[i].rs2)&1) speculate_mov(dops[i].rs2,dops[i].rt1);
       else if((smrv_weak>>dops[i].rs1)&1) speculate_mov_weak(dops[i].rs1,dops[i].rt1);
@@ -4705,7 +5472,7 @@ static int assemble(struct compile_state *st, int i,
       multdiv_prepare_stall(st, i, i_regs, ccadj_);
       break;
     case MOV:
-      mov_assemble(i, i_regs);
+      mov_assemble(st, i, i_regs);
       break;
     case SYSCALL:
       exception_assemble(st, i, i_regs, ccadj_);
@@ -4776,6 +5543,8 @@ static int internal_branch(struct compile_state *st, int addr)
 static void wb_invalidate(signed char pre[],signed char entry[],uint64_t dirty,uint64_t u)
 {
   int hr;
+  if (regmap_eq(pre, entry))
+    return;
   for(hr=0;hr<HOST_REGS;hr++) {
     if(hr!=EXCLUDE_REG) {
       if(pre[hr]!=entry[hr]) {
@@ -4828,6 +5597,8 @@ static void load_regs(signed char entry[], signed char regmap[], int rs1, int rs
 static void loop_preload(signed char pre[],signed char entry[])
 {
   int hr;
+  if (regmap_eq(pre, entry))
+    return;
   for (hr = 0; hr < HOST_REGS; hr++) {
     int r = entry[hr];
     if (r >= 0 && pre[hr] != r && get_reg(pre, r) < 0) {
@@ -4843,7 +5614,9 @@ static void loop_preload(signed char pre[],signed char entry[])
 // AGEN is assigned by pass5b_preallocate2
 static void address_generation(int i, const struct regstat *i_regs, signed char entry[])
 {
-  if (dops[i].is_load || dops[i].is_store) {
+  if (grp_dep(i) && !cinfo[i].grp_addr)
+    cinfo[i].addr = HOST_TEMPREG; // not needed, the group's base is used
+  else if (dops[i].is_load || dops[i].is_store) {
     int ra = -1;
     int agr = AGEN1 + (i&1);
     if(dops[i].itype==LOAD) {
@@ -5003,15 +5776,16 @@ static int get_final_value(struct compile_state *st, int hr, int i, u_int *value
 static void load_consts(struct compile_state *st, signed char pre[],
   signed char regmap[], int i)
 {
+  u_int todo;
   int hr,hr2;
   // propagate loaded constant flags
   if(i==0||dops[i].bt)
     regs[i].loadedconst=0;
-  else {
+  else if (regs[i-1].isconst & regs[i-1].loadedconst & regs[i].isconst) {
     for (hr = 0; hr < HOST_REGS; hr++) {
       if (hr == EXCLUDE_REG || regmap[hr] < 0 || pre[hr] != regmap[hr])
         continue;
-      if ((((regs[i-1].isconst & regs[i-1].loadedconst) >> hr) & 1)
+      if ((((regs[i-1].isconst & regs[i-1].loadedconst & regs[i].isconst) >> hr) & 1)
           && regmap[hr] == regs[i-1].regmap[hr])
       {
         regs[i].loadedconst |= 1u << hr;
@@ -5019,13 +5793,11 @@ static void load_consts(struct compile_state *st, signed char pre[],
     }
   }
   // Load 32-bit regs
-  for(hr=0;hr<HOST_REGS;hr++) {
-    if(hr!=EXCLUDE_REG&&regmap[hr]>=0) {
-      //if(entry[hr]!=regmap[hr]) {
-      if(!((regs[i].loadedconst>>hr)&1)) {
-        assert(regmap[hr]<64);
-        if(((regs[i].isconst>>hr)&1)&&regmap[hr]>0) {
-          u_int value, similar=0;
+  todo = regs[i].isconst & ~regs[i].loadedconst;
+  for (hr = 0; hr < HOST_REGS && (todo >> hr); hr++) {
+    if (((todo >> hr) & 1) && hr != EXCLUDE_REG && regmap[hr] > 0) {
+          u_int value, similar = 0;
+          assert(regmap[hr] < 64);
           if(get_final_value(st, hr, i, &value)) {
             // see if some other register has similar value
             for(hr2=0;hr2<HOST_REGS;hr2++) {
@@ -5051,8 +5823,6 @@ static void load_consts(struct compile_state *st, signed char pre[],
             }
           }
           regs[i].loadedconst|=1<<hr;
-        }
-      }
     }
   }
 }
@@ -5852,17 +6622,30 @@ static void rjump_assemble(struct compile_state *st, int i, const struct regstat
 
 static void vsync_hack_assemble(int i, int ld_ofs, int cc)
 {
+  signed char regmap[HOST_REGS];
   int sp = get_reg(branch_regs[i].regmap, 29);
   int ro = get_reg(branch_regs[i].regmap, ROREG);
-  int tmp = get_reg_temp(branch_regs[i].regmap);
   int cycles = CLOCK_ADJUST(9+5) * 16;
   void *t_exit[3], *loop_target, *t_loop_break;
-  int j;
+  int j, tmp;
+
+  // sp and ram_offset may not be allocated if the loop is split over
+  // blocks, load them to temp regs then (not dirty if not allocated)
+  memcpy(regmap, branch_regs[i].regmap, sizeof(regmap));
+  if (sp < 0 && (sp = get_reg_temp(regmap)) >= 0)
+    regmap[sp] = 29;
+  if (ram_offset && ro < 0 && (ro = get_reg_temp(regmap)) >= 0)
+    regmap[ro] = ROREG;
+  tmp = get_reg_temp(regmap);
   if (sp < 0 || (ram_offset && ro < 0) || tmp < 0) {
-    //printf("vsync hack r %d %d %d\n", sp, ro, tmp);
+    drc_unhandled("vsync hack r %d %d %d\n", sp, ro, tmp);
     return;
   }
   assem_debug("; vsync hack\n");
+  if (get_reg(branch_regs[i].regmap, 29) < 0)
+    emit_loadreg(29, sp);
+  if (ro >= 0 && get_reg(branch_regs[i].regmap, ROREG) < 0)
+    emit_loadreg(ROREG, ro);
   host_tempreg_acquire();
   emit_cmpimm(cc, -cycles);
   t_exit[0] = out;
@@ -6651,6 +7434,7 @@ void new_dynarec_clear_full(void)
   inv_code_start=inv_code_end=~0;
   hack_addr=0;
   f1_hack=0;
+  grp_fails = 0; // the BLOCKF_NO_GRP blocks go away below
   for (n = 0; n < ARRAY_SIZE(blocks); n++)
     blocks_clear(&blocks[n]);
   block_oldest = block_last_compiled = NULL;
@@ -6674,7 +7458,7 @@ void new_dynarec_clear_full(void)
 static int pgsize(void)
 {
   long ret = -1;
-#ifdef _SC_PAGESIZE
+#if defined(_SC_PAGESIZE) && !defined(HAVE_LIBNX)
   ret = sysconf(_SC_PAGESIZE);
 #endif
   if (ret < 1)
@@ -6982,46 +7766,61 @@ static void force_intcall(int i)
   cinfo[i].ba = -1;
 }
 
-static noinline void do_vsync(struct compile_state *st, int i, u32 addr)
+static u32 ram_word(u32 a)
 {
-  // lui a0, x; addiu a0, x; jal puts
-  char *str = NULL;
-  int j, t, jals_cnt = 0;
+  return *(u32 *)((char *)psxRegs.ptrs.psxM + (a & 0x1ffffc));
+}
 
-  str = (char *)psxRegs.ptrs.psxM + (addr & 0x1fffff);
-  if (!str || strncmp(str, "VSync: timeout", 14))
+// PsyQ VSync() timeout loop:
+//  t: lw   x, d(sp)
+//     nop
+//     addiu x, x, -1   (or at t+12 in some compiler variant)
+//     sw   x, d(sp)
+//     ...  lui a0, "VSync: timeout"; addiu a0; jal puts (or jal; addiu) ...
+//     lw   y, <vsync counter>
+//     nop
+//     slt  y, y, z
+//  j: bnez y, t
+// The loop is often split over blocks (depending on where execution
+// first entered it), so only the final branch needs to be in this block,
+// the rest is checked in RAM. See also: psxBiosCheckExe()
+static noinline void find_vsync(struct compile_state *st, int j)
+{
+  u32 b = st->start + j*4, t = cinfo[j].ba, a, w, w2, saddr;
+  const char *str;
+
+  if (!is_ram_addr(t) || t >= b || b - t > 64*4
+      || b - t < 8*4)
     return;
-  // jal clearPad, jal clearRCnt; j return; nop
-  for (j = i+1; j < st->slen; j++) {
-    if (dops[j].itype == SHIFTIMM || dops[j].itype == IMM16 || dops[j].itype == ALU)
+  if ((ram_word(b - 12) >> 26) != 0x23           // lw y, counter
+      || (ram_word(b - 4) & 0xfc00003f) != 0x2a) // slt y, y, z
+    return;
+  w = ram_word(t);
+  if ((w >> 21) != ((0x23 << 5) | 29) || (w & 0xffff) >= 1024) // lw x, d(sp)
+    return;
+  w2 = ram_word(t + 8);
+  if ((w2 >> 26) != 0x09) // other compiler: lw x; lw y; nop; addiu z, y, -1
+    w2 = ram_word(t + 12);
+  if ((w2 >> 26) != 0x09 || (w2 & 0xffff) != 0xffff) // addiu x, x, -1
+    return;
+  for (a = t + 4*4; a < b - 12; a += 4) {
+    if ((ram_word(a) & 0xffff0000) != 0x3c040000) // lui a0, hi
       continue;
-    if (dops[j].opcode == 0x03) {
-      jals_cnt++; continue;
-    }
-    break;
+    w2 = ram_word(a + 4);
+    if ((w2 >> 26) == 0x03) // jal puts; addiu in the delay slot
+      w2 = ram_word(a + 8);
+    if ((w2 & 0xffff0000) != 0x24840000) // addiu a0, a0, lo
+      continue;
+    saddr = (ram_word(a) << 16) + (s16)w2;
+    if (!is_ram_addr(saddr))
+      continue;
+    str = (char *)psxRegs.ptrs.psxM + (saddr & 0x1fffff);
+    if (strncmp(str, "VSync: timeout", 14))
+      continue;
+    SysPrintf("vsync @%08x\n", t);
+    vsync_hack = (j << 16) | (w & 0xffff);
+    return;
   }
-  if (j >= st->slen || jals_cnt != 3 || dops[j++].opcode != 0x02)
-    return;
-  for (; j < st->slen; j++)
-    if (dops[j].itype != SHIFTIMM && dops[j].itype != IMM16)
-      break;
-  if (j >= st->slen || dops[j].opcode != 0x23) // lw x, condition
-    return;
-  j += 2;
-  if (dops[j].opcode != 0 || dops[j].opcode2 != 0x2A) // slt x, y
-    return;
-  if (dops[++j].opcode != 0x05) // bnez x, loop
-    return;
-  t = (cinfo[j].ba - st->start) / 4;
-  if (t < 0 || t >= st->slen)
-    return;
-  // lw x, d(sp)
-  if (dops[t].opcode != 0x23 || dops[t].rs1 != 29 || (u32)cinfo[t].imm >= 1024)
-    return;
-  if (dops[t+2].opcode != 0x09 || cinfo[t+2].imm != -1) // addiu x, -1
-    return;
-  SysPrintf("vsync @%08x\n", st->start + t*4);
-  vsync_hack = (j << 16) | (cinfo[t].imm & 0xffff);
 }
 
 static int apply_hacks(struct compile_state *st)
@@ -7041,18 +7840,12 @@ static int apply_hacks(struct compile_state *st)
       SysPrintf("PE2 hack @%08x\n", st->start + (i+3)*4);
       dops[i + 3].itype = NOP;
     }
-    // see also: psxBiosCheckExe()
-    if (i > 4 && is_ram_addr(st->start) &&
-          dops[i].opcode == 0x0f && dops[i].rt1 == 4 &&            // lui
-        ((dops[i+1].opcode == 0x09 && dops[i+2].opcode == 0x03) || // addiu; jal
-         (dops[i+1].opcode == 0x03 && dops[i+2].opcode == 0x09)) &&
-         (dops[i-1].opcode == 0x05 || dops[i-2].opcode == 0x05))
-    {
-      int a = dops[i+1].opcode == 0x09 ? 1 : 2;
-      u32 addr = (cinfo[i].imm << 16) + (signed short)cinfo[i+a].imm;
-      if (dops[i+a].rt1 == 4 && dops[i+a].rs1 == 4 && is_ram_addr(addr))
-        do_vsync(st, i, addr);
-    }
+  }
+  if (is_ram_addr(st->start)) {
+    for (i = 0; i < st->slen && !vsync_hack; i++)
+      if (dops[i].opcode == 0x05 && dops[i].rs2 == 0 // bnez, backwards
+          && cinfo[i].ba < st->start + i*4)
+        find_vsync(st, i);
   }
   if (st->source[0] == 0x3c05edb8 && st->source[1] == 0x34a58320)
   {
@@ -7516,6 +8309,7 @@ static noinline void pass1a_disassemble(struct compile_state *st, u_int pagelimi
     }
     if (force_j_to_interpreter) {
       force_intcall(j);
+      ds_next = 0;
       done = 2;
       i = j; // don't compile the problematic branch/load/etc
     }
@@ -7602,6 +8396,46 @@ static noinline void pass1a_disassemble(struct compile_state *st, u_int pagelimi
   assert(i > 0);
   assert(!dops[i-1].is_jump);
   st->slen = i;
+}
+
+// 'lwl rt, n+3(rs); lwr rt, n(rs)' (either order) loads the whole
+// unaligned word: turn the 1st into a LOAD (opcode OP_PSEUDO_LWLR), the 2nd a NOP.
+// Same for swl+swr -> STORE (opcode OP_PSEUDO_SWLR)
+static noinline void pass1c_merge_lwlr(struct compile_state *st)
+{
+  int i;
+  for (i = 0; i < st->slen - 1; i++) {
+    int l = i, r = i + 1, ld = dops[i].itype == LOADLR;
+    if (dops[i].itype != (ld ? LOADLR : STORELR) || dops[i+1].itype != dops[i].itype)
+      continue;
+    if (dops[i].opcode == (ld ? 0x26 : 0x2e))
+      l = i + 1, r = i;
+    if (dops[l].opcode != (ld ? 0x22 : 0x2a) || dops[r].opcode != (ld ? 0x26 : 0x2e))
+      continue;
+    if (dops[i].is_ds || dops[i+1].bt || dops[i].rs1 != dops[i+1].rs1
+        || cinfo[l].imm != cinfo[r].imm + 3)
+      continue;
+    if (ld && (dops[i].rt1 != dops[i+1].rt1 || dops[i].rt1 == 0
+               || dops[i].rt1 == dops[i].rs1))
+      continue;
+    if (!ld && dops[i].rs2 != dops[i+1].rs2)
+      continue;
+    dops[i].itype = ld ? LOAD : STORE;
+    dops[i].opcode = ld ? OP_PSEUDO_LWLR : OP_PSEUDO_SWLR;
+    if (ld)
+      dops[i].rs2 = 0;
+    dops[i].ls_type = LS_32;
+    dops[i].may_except = 0;
+    cinfo[i].imm = cinfo[r].imm;
+    cinfo[i].ls_swl_first = !ld && l == i;
+    dops[i+1].itype = NOP;
+    dops[i+1].rs1 = dops[i+1].rs2 = dops[i+1].rt1 = dops[i+1].rt2 = 0;
+    dops[i+1].is_load = dops[i+1].is_delay_load = dops[i+1].is_store = 0;
+    dops[i+1].ls_type = 0;
+    dops[i+1].may_except = 0;
+    cinfo[i+1].imm = 0;
+    i++;
+  }
 }
 
 static noinline void pass1b_bt(struct compile_state *st)
@@ -7741,6 +8575,9 @@ static noinline void pass2b_unneeded_regs(struct compile_state *st,
     u|=1;
     // Save it
     st->unneeded_reg[i]=u;
+#if defined(DRC_DBG) || defined(DRC_CMP_RUN)
+    st->unneeded_reg[i]=1;
+#endif
     gte_unneeded[i]=gte_u;
     /*
     printf("ur (%d,%d) %x: ",istart,iend,st->start+i*4);
@@ -7794,7 +8631,7 @@ static noinline void pass2a_unneeded(struct compile_state *st)
   }
 }
 
-static noinline void pass3_register_alloc(struct compile_state *st, u_int addr)
+static noinline void pass3_register_alloc(struct compile_state *st)
 {
   struct regstat current; // Current register allocations/status
   clear_all_regs(current.regmap_entry);
@@ -8336,7 +9173,7 @@ static noinline void pass3_register_alloc(struct compile_state *st, u_int addr)
     {
       cc = cc_raw = 0;
     }
-#if !defined(DRC_DBG)
+#if !defined(DRC_DBG) && !defined(DRC_CMP_RUN)
     else if(dops[i].itype==C2OP&&gte_cycletab[st->source[i]&0x3f]>2)
     {
       // this should really be removed since the real stalls have been implemented,
@@ -8364,12 +9201,15 @@ static noinline void pass3_register_alloc(struct compile_state *st, u_int addr)
       regs[i].isconst=current.isconst;
       memcpy(constmap[i],current_constmap,sizeof(constmap[i]));
     }
-    for(hr=0;hr<HOST_REGS;hr++) {
-      if(hr!=EXCLUDE_REG&&regs[i].regmap[hr]>=0) {
-        if(regmap_pre[i][hr]!=regs[i].regmap[hr]) {
-          regs[i].wasconst&=~(1<<hr);
+    {
+      u_int clear = 0;
+      for (hr = 0; hr < HOST_REGS; hr++) {
+        if (hr != EXCLUDE_REG && regs[i].regmap[hr] >= 0) {
+          if (regmap_pre[i][hr] != regs[i].regmap[hr])
+            clear |= 1u << hr;
         }
       }
+      regs[i].wasconst &= ~clear;
     }
     //regs[i].waswritten=current.waswritten;
   }
@@ -8377,8 +9217,9 @@ static noinline void pass3_register_alloc(struct compile_state *st, u_int addr)
 
 static noinline void pass4_cull_unused_regs(struct compile_state *st)
 {
+  const u_int hr_mask = (1u << HOST_REGS) - 1;
   u_int last_needed_regs[4] = {0,0,0,0};
-  u_int nr=0;
+  u_int nr = 0, m;
   int i;
 
   for (i = st->slen - 1; i >= 0; i--)
@@ -8410,8 +9251,9 @@ static noinline void pass4_cull_unused_regs(struct compile_state *st)
       {
         if(i<st->slen-2) {
           nr |= last_needed_regs[(i+2) & 3];
-          for(hr=0;hr<HOST_REGS;hr++)
+          for (m = nr & hr_mask; m; m &= m - 1) // loop set bits in nr
           {
+            hr = __builtin_ctz(m);
             if(regmap_pre[i+2][hr]>=0&&get_reg(regs[i+2].regmap_entry,regmap_pre[i+2][hr])<0) nr&=~(1<<hr);
             //if((regmap_entry[i+2][hr])>=0) if(!((nr>>hr)&1)) printf("%x-bogus(%d=%d)\n",st->start+i*4,hr,regmap_entry[i+2][hr]);
           }
@@ -8444,7 +9286,8 @@ static noinline void pass4_cull_unused_regs(struct compile_state *st)
     else // Non-branch
     {
       if(i<st->slen-1) {
-        for(hr=0;hr<HOST_REGS;hr++) {
+        for (m = nr & hr_mask; m; m &= m - 1) {
+          hr = __builtin_ctz(m);
           if(regmap_pre[i+1][hr]>=0&&get_reg(regs[i+1].regmap_entry,regmap_pre[i+1][hr])<0) nr&=~(1<<hr);
           if(regs[i].regmap[hr]!=regmap_pre[i+1][hr]) nr&=~(1<<hr);
           if(regs[i].regmap[hr]!=regmap_pre[i][hr]) nr&=~(1<<hr);
@@ -8471,13 +9314,14 @@ static noinline void pass4_cull_unused_regs(struct compile_state *st)
     }
 
     if (i > 0 && !dops[i].bt && regs[i].wasdirty)
-    for(hr=0;hr<HOST_REGS;hr++)
+    for (m = regs[i].wasdirty & hr_mask; m; m &= m - 1)
     {
+      hr = __builtin_ctz(m);
       // Don't store a register immediately after writing it,
       // may prevent dual-issue.
       // But do so if this is a branch target, otherwise we
       // might have to load the register before the branch.
-      if((regs[i].wasdirty>>hr)&1) {
+      {
         if((regmap_pre[i][hr]>0&&!((st->unneeded_reg[i]>>regmap_pre[i][hr])&1))) {
           if(dops[i-1].rt1==regmap_pre[i][hr]) nr|=1<<hr;
           if(dops[i-1].rt2==regmap_pre[i][hr]) nr|=1<<hr;
@@ -8497,93 +9341,102 @@ static noinline void pass4_cull_unused_regs(struct compile_state *st)
     last_needed_regs[i & 3] = nr;
 
     // Deallocate unneeded registers
-    for(hr=0;hr<HOST_REGS;hr++)
+    if (dops[i].is_jump)
     {
-      if(!((nr>>hr)&1)) {
+      int map1 = 0, map2 = 0, temp = 0; // or -1 ??
+      int keep_pre2 = !dops[i].is_ujump && i < st->slen-2;
+      signed char rs1 = dops[i].rs1, rs2 = dops[i].rs2;
+      signed char rt1 = dops[i].rt1, rt2 = dops[i].rt2;
+      signed char ds_rs1 = dops[i+1].rs1, ds_rs2 = dops[i+1].rs2;
+      signed char ds_rt1 = dops[i+1].rt1, ds_rt2 = dops[i+1].rt2;
+      if (dops[i+1].is_load || dops[i+1].is_store)
+        map1 = ROREG;
+      if (dops[i+1].is_store)
+        map2 = INVCP;
+      if(dops[i+1].itype==LOADLR || dops[i+1].itype==STORELR || dops[i+1].itype==C2LS)
+        temp = FTEMP;
+      for (m = ~nr & hr_mask; m; m &= m - 1)
+      {
+        hr = __builtin_ctz(m);
         if(regs[i].regmap_entry[hr]!=CCREG) regs[i].regmap_entry[hr]=-1;
-        if(dops[i].is_jump)
+        if(regs[i].regmap[hr]!=rs1 && regs[i].regmap[hr]!=rs2 &&
+           regs[i].regmap[hr]!=rt1 && regs[i].regmap[hr]!=rt2 &&
+           regs[i].regmap[hr]!=ds_rt1 && regs[i].regmap[hr]!=ds_rt2 &&
+           regs[i].regmap[hr]!=ds_rs1 && regs[i].regmap[hr]!=ds_rs2 &&
+           regs[i].regmap[hr]!=temp && regs[i].regmap[hr]!=PTEMP &&
+           regs[i].regmap[hr]!=RHASH && regs[i].regmap[hr]!=RHTBL &&
+           regs[i].regmap[hr]!=RTEMP && regs[i].regmap[hr]!=CCREG &&
+           regs[i].regmap[hr]!=map1 && regs[i].regmap[hr]!=map2)
         {
-          int map1 = 0, map2 = 0, temp = 0; // or -1 ??
-          if (dops[i+1].is_load || dops[i+1].is_store)
-            map1 = ROREG;
-          if (dops[i+1].is_store)
-            map2 = INVCP;
-          if(dops[i+1].itype==LOADLR || dops[i+1].itype==STORELR || dops[i+1].itype==C2LS)
-            temp = FTEMP;
-          if(regs[i].regmap[hr]!=dops[i].rs1 && regs[i].regmap[hr]!=dops[i].rs2 &&
-             regs[i].regmap[hr]!=dops[i].rt1 && regs[i].regmap[hr]!=dops[i].rt2 &&
-             regs[i].regmap[hr]!=dops[i+1].rt1 && regs[i].regmap[hr]!=dops[i+1].rt2 &&
-             regs[i].regmap[hr]!=dops[i+1].rs1 && regs[i].regmap[hr]!=dops[i+1].rs2 &&
-             regs[i].regmap[hr]!=temp && regs[i].regmap[hr]!=PTEMP &&
-             regs[i].regmap[hr]!=RHASH && regs[i].regmap[hr]!=RHTBL &&
-             regs[i].regmap[hr]!=RTEMP && regs[i].regmap[hr]!=CCREG &&
-             regs[i].regmap[hr]!=map1 && regs[i].regmap[hr]!=map2)
+          regs[i].regmap[hr]=-1;
+          regs[i].isconst&=~(1<<hr);
+          regs[i].dirty&=~(1<<hr);
+          regs[i+1].wasdirty&=~(1<<hr);
+          if(branch_regs[i].regmap[hr]!=rs1 && branch_regs[i].regmap[hr]!=rs2 &&
+             branch_regs[i].regmap[hr]!=rt1 && branch_regs[i].regmap[hr]!=rt2 &&
+             branch_regs[i].regmap[hr]!=ds_rt1 && branch_regs[i].regmap[hr]!=ds_rt2 &&
+             branch_regs[i].regmap[hr]!=ds_rs1 && branch_regs[i].regmap[hr]!=ds_rs2 &&
+             branch_regs[i].regmap[hr]!=temp && branch_regs[i].regmap[hr]!=PTEMP &&
+             branch_regs[i].regmap[hr]!=RHASH && branch_regs[i].regmap[hr]!=RHTBL &&
+             branch_regs[i].regmap[hr]!=RTEMP && branch_regs[i].regmap[hr]!=CCREG &&
+             branch_regs[i].regmap[hr]!=map1 && branch_regs[i].regmap[hr]!=map2)
           {
+            branch_regs[i].regmap[hr]=-1;
+            branch_regs[i].regmap_entry[hr]=-1;
+            if (keep_pre2) {
+              regmap_pre[i+2][hr]=-1;
+              regs[i+2].wasconst&=~(1<<hr);
+            }
+          }
+        }
+      }
+    }
+    else
+    {
+      // Non-branch
+      int map1 = -1, map2 = -1, temp = -1;
+      int has_next = i < st->slen-1 && !dops[i].is_ds;
+      signed char rs1 = dops[i].rs1, rs2 = dops[i].rs2;
+      signed char rt1 = dops[i].rt1, rt2 = dops[i].rt2;
+      if (dops[i].is_load || dops[i].is_store)
+        map1 = ROREG;
+      if (dops[i].is_store)
+        map2 = INVCP;
+      if (dops[i].itype==LOADLR || dops[i].itype==STORELR || dops[i].itype==C2LS)
+        temp = FTEMP;
+      for (m = ~nr & hr_mask; m; m &= m - 1)
+      {
+        hr = __builtin_ctz(m);
+        if(regs[i].regmap_entry[hr]!=CCREG) regs[i].regmap_entry[hr]=-1;
+        if(i>0)
+        {
+          if(regs[i].regmap[hr]!=rt1 && regs[i].regmap[hr]!=rt2 &&
+             regs[i].regmap[hr]!=rs1 && regs[i].regmap[hr]!=rs2 &&
+             regs[i].regmap[hr]!=temp && regs[i].regmap[hr]!=map1 && regs[i].regmap[hr]!=map2 &&
+             //(dops[i].itype!=SPAN||regs[i].regmap[hr]!=CCREG)
+             regs[i].regmap[hr] != CCREG)
+          {
+            if (has_next) {
+              assert(regs[i].regmap[hr]<64);
+              if(regmap_pre[i+1][hr]!=-1 || regs[i].regmap[hr]>0)
+              if(regmap_pre[i+1][hr]!=regs[i].regmap[hr])
+              {
+                SysPrintf_lim("fail: %x (%d %d!=%d)\n",
+                  st->start+i*4, hr, regmap_pre[i+1][hr], regs[i].regmap[hr]);
+                assert(regmap_pre[i+1][hr]==regs[i].regmap[hr]);
+              }
+              regmap_pre[i+1][hr]=-1;
+              if(regs[i+1].regmap_entry[hr]==CCREG) regs[i+1].regmap_entry[hr]=-1;
+              regs[i+1].wasconst&=~(1<<hr);
+            }
             regs[i].regmap[hr]=-1;
             regs[i].isconst&=~(1<<hr);
             regs[i].dirty&=~(1<<hr);
             regs[i+1].wasdirty&=~(1<<hr);
-            if(branch_regs[i].regmap[hr]!=dops[i].rs1 && branch_regs[i].regmap[hr]!=dops[i].rs2 &&
-               branch_regs[i].regmap[hr]!=dops[i].rt1 && branch_regs[i].regmap[hr]!=dops[i].rt2 &&
-               branch_regs[i].regmap[hr]!=dops[i+1].rt1 && branch_regs[i].regmap[hr]!=dops[i+1].rt2 &&
-               branch_regs[i].regmap[hr]!=dops[i+1].rs1 && branch_regs[i].regmap[hr]!=dops[i+1].rs2 &&
-               branch_regs[i].regmap[hr]!=temp && branch_regs[i].regmap[hr]!=PTEMP &&
-               branch_regs[i].regmap[hr]!=RHASH && branch_regs[i].regmap[hr]!=RHTBL &&
-               branch_regs[i].regmap[hr]!=RTEMP && branch_regs[i].regmap[hr]!=CCREG &&
-               branch_regs[i].regmap[hr]!=map1 && branch_regs[i].regmap[hr]!=map2)
-            {
-              branch_regs[i].regmap[hr]=-1;
-              branch_regs[i].regmap_entry[hr]=-1;
-              if (!dops[i].is_ujump)
-              {
-                if (i < st->slen-2) {
-                  regmap_pre[i+2][hr]=-1;
-                  regs[i+2].wasconst&=~(1<<hr);
-                }
-              }
-            }
           }
         }
-        else
-        {
-          // Non-branch
-          if(i>0)
-          {
-            int map1 = -1, map2 = -1, temp=-1;
-            if (dops[i].is_load || dops[i].is_store)
-              map1 = ROREG;
-            if (dops[i].is_store)
-              map2 = INVCP;
-            if (dops[i].itype==LOADLR || dops[i].itype==STORELR || dops[i].itype==C2LS)
-              temp = FTEMP;
-            if(regs[i].regmap[hr]!=dops[i].rt1 && regs[i].regmap[hr]!=dops[i].rt2 &&
-               regs[i].regmap[hr]!=dops[i].rs1 && regs[i].regmap[hr]!=dops[i].rs2 &&
-               regs[i].regmap[hr]!=temp && regs[i].regmap[hr]!=map1 && regs[i].regmap[hr]!=map2 &&
-               //(dops[i].itype!=SPAN||regs[i].regmap[hr]!=CCREG)
-               regs[i].regmap[hr] != CCREG)
-            {
-              if(i<st->slen-1&&!dops[i].is_ds) {
-                assert(regs[i].regmap[hr]<64);
-                if(regmap_pre[i+1][hr]!=-1 || regs[i].regmap[hr]>0)
-                if(regmap_pre[i+1][hr]!=regs[i].regmap[hr])
-                {
-                  SysPrintf_lim("fail: %x (%d %d!=%d)\n",
-                    st->start+i*4, hr, regmap_pre[i+1][hr], regs[i].regmap[hr]);
-                  assert(regmap_pre[i+1][hr]==regs[i].regmap[hr]);
-                }
-                regmap_pre[i+1][hr]=-1;
-                if(regs[i+1].regmap_entry[hr]==CCREG) regs[i+1].regmap_entry[hr]=-1;
-                regs[i+1].wasconst&=~(1<<hr);
-              }
-              regs[i].regmap[hr]=-1;
-              regs[i].isconst&=~(1<<hr);
-              regs[i].dirty&=~(1<<hr);
-              regs[i+1].wasdirty&=~(1<<hr);
-            }
-          }
-        }
-      } // if needed
-    } // for hr
+      }
+    }
   }
 }
 
@@ -9073,6 +9926,7 @@ static noinline void pass6_clean_registers_r(struct compile_state *st,
   int istart, int iend, int wr)
 {
   u_int start = st->start;
+  u_int hr_mask = (1u << HOST_REGS) - 1;
   int i;
   int r;
   u_int will_dirty_i,will_dirty_next,temp_will_dirty;
@@ -9084,6 +9938,9 @@ static noinline void pass6_clean_registers_r(struct compile_state *st,
     will_dirty_i=will_dirty_next=will_dirty[iend+1];
     wont_dirty_i=wont_dirty_next=wont_dirty[iend+1];
   }
+#if EXCLUDE_REG >= 0
+  hr_mask &= ~(1u << EXCLUDE_REG);
+#endif
   for (i=iend;i>=istart;i--)
   {
     signed char rregmap_i[RRMAP_SIZE];
@@ -9353,25 +10210,15 @@ static noinline void pass6_clean_registers_r(struct compile_state *st,
         if(dops[i].is_jump)
         {
           if (i < iend-1 && !dops[i].is_ujump) {
-            for(r=0;r<HOST_REGS;r++) {
-              if(r!=EXCLUDE_REG) {
-                if(regs[i].regmap[r]==regmap_pre[i+2][r]) {
-                  regs[i+2].wasdirty&=wont_dirty_i|~(1<<r);
-                }else {/*printf("i: %x (%d) mismatch(+2): %d\n",start+i*4,i,r);assert(!((wont_dirty_i>>r)&1));*/}
-              }
-            }
+            u_int m = regmap_eq_mask(regs[i].regmap, regmap_pre[i+2]);
+            regs[i+2].wasdirty &= wont_dirty_i | ~m;
           }
         }
         else
         {
           if(i<iend) {
-            for(r=0;r<HOST_REGS;r++) {
-              if(r!=EXCLUDE_REG) {
-                if(regs[i].regmap[r]==regmap_pre[i+1][r]) {
-                  regs[i+1].wasdirty&=wont_dirty_i|~(1<<r);
-                }else {/*printf("i: %x (%d) mismatch(+1): %d\n",start+i*4,i,r);assert(!((wont_dirty_i>>r)&1));*/}
-              }
-            }
+            u_int m = regmap_eq_mask(regs[i].regmap, regmap_pre[i+1]);
+            regs[i+1].wasdirty &= wont_dirty_i | ~m;
           }
         }
         #endif
@@ -9379,18 +10226,20 @@ static noinline void pass6_clean_registers_r(struct compile_state *st,
     // Deal with changed mappings
     temp_will_dirty=will_dirty_i;
     temp_wont_dirty=wont_dirty_i;
-    for(r=0;r<HOST_REGS;r++) {
-      if(r!=EXCLUDE_REG) {
+    {
+      // unchanged ones (each reg only affects its own bit)
+      u_int m = regmap_eq_mask(regs[i].regmap, regmap_pre[i]);
+      if(wr) {
+        #ifndef DESTRUCTIVE_WRITEBACK
+        regs[i].wasdirty&=wont_dirty_i|~m;
+        #endif
+        regs[i].wasdirty|=will_dirty_i&m;
+      }
+      m = ~m & hr_mask;
+      for (; m; m &= m - 1) {
         int nr;
-        if(regs[i].regmap[r]==regmap_pre[i][r]) {
-          if(wr) {
-            #ifndef DESTRUCTIVE_WRITEBACK
-            regs[i].wasdirty&=wont_dirty_i|~(1<<r);
-            #endif
-            regs[i].wasdirty|=will_dirty_i&(1<<r);
-          }
-        }
-        else if(regmap_pre[i][r]>=0&&(nr=get_rreg(rregmap_i,regmap_pre[i][r]))>=0) {
+        r = __builtin_ctz(m);
+        if(regmap_pre[i][r]>=0&&(nr=get_rreg(rregmap_i,regmap_pre[i][r]))>=0) {
           // Register moved to a different register
           will_dirty_i&=~(1<<r);
           wont_dirty_i&=~(1<<r);
@@ -9604,11 +10453,192 @@ static void block_info_finish(const struct compile_state *st,
   perf_dump_write(st, beginning, end);
 }
 
+// called from do_grpstub, only invalidates, the compiling is done by
+// jump_to_new_pc (compiling here could overwrite the calling stub).
+// new_recompile_block() then sees grp_resume and recompiles the block from
+// its start without groups, with an extra entry at vaddr.
+void ndrc_grp_fail(u_int vaddr, u_int start)
+{
+  struct block_info *block;
+  grp_fails++;
+  drc_unhandled("grp fail #%d %08x (block %08x)\n", grp_fails, vaddr, start);
+  for (block = blocks[get_page(start)]; block != NULL; block = block->next_by_vaddr) {
+    if (block->start == start && !block->is_dirty) {
+      block->flags |= BLOCKF_NO_RESTORE | BLOCKF_NO_GRP;
+      block->grp_resume = vaddr;
+      invalidate_block(block);
+      do_clear_cache();
+      mini_ht_clear();
+    }
+  }
+}
+
+// a dirty block with unchanged code that had a group fail, to resume at
+// addr or to be recompiled from addr again
+static struct block_info *grp_failed_block(u_int addr)
+{
+  u_int page, end_page = get_page(addr);
+  for (page = get_page_prev(addr); page <= end_page; page++) {
+    struct block_info *block;
+    for (block = blocks[page]; block != NULL; block = block->next_by_vaddr) {
+      if (addr < block->start)
+        break;
+      if (!block->is_dirty || !(block->flags & BLOCKF_NO_GRP))
+        continue;
+      if (block->grp_resume != addr && block->start != addr)
+        continue;
+      // not if the code changed (overlays, another game after a reset)
+      if (block->copy && memcmp(block->source, block->copy, block->len))
+        continue;
+      return block;
+    }
+  }
+  return NULL;
+}
+
+static int grp_store_needs_smc(const struct compile_state *st, int i)
+{
+  // must match do_store_smc_check()
+  int n = i + 1 + is_pseudo_lr(i);
+  if (HACK_ENABLED(NDHACK_NO_SMC_CHECK) || dops[i].rs1 == 29)
+    return 0;
+  if (n < st->slen && dops[n].is_store && dops[n].rs1 == dops[i].rs1
+      && abs(cinfo[n].imm - cinfo[i].imm) <= 32)
+    return 0;
+  return 1;
+}
+
+static int grp_size(int op)
+{
+  if (op == OP_PSEUDO_LWLR || op == OP_PSEUDO_SWLR)
+    return 4;
+  return (op & 3) == 3 || (op & 0x30) == 0x30 ? 4 : 1 << (op & 3); // lwc2/swc2: 4
+}
+
+static int grp_member_ok(const struct compile_state *st, int h, int j)
+{
+  int d = cinfo[j].imm - cinfo[h].imm, op = dops[j].opcode;
+  int small = op == 0x20 || op == 0x21 || op == 0x25 || op == 0x29; // ldrsb/h, strh
+  if (dops[j].itype == C2LS) {
+    u_int copr = (st->source[j] >> 16) & 0x1f;
+    if (copr == 15 || copr == 28 || copr == 29 || copr == 30) // need a temp
+      return 0;
+  }
+  else if (dops[j].itype != LOAD && dops[j].itype != STORE)
+    return 0;
+  if (dops[j].is_ds || dops[j].may_except || dops[j].rs1 != dops[h].rs1)
+    return 0;
+#ifdef NO_UNALIGNED_LDST
+  if (is_pseudo_lr(j)) // not handled
+    return 0;
+#endif
+  if (j > h && dops[j].bt)
+    return 0;
+#if defined(__aarch64__)
+  // ldur or scaled unsigned offset
+  (void)small;
+  if ((d < -256 || d >= 256) && (d < 0 || (d & (grp_size(op) - 1))
+                                 || d >= 4096 * grp_size(op)))
+    return 0;
+#else
+  if (small ? (d <= -256 || d >= 256) : (d <= -4096 || d >= 4096))
+    return 0;
+#endif
+  if (dops[j].itype == LOAD) {
+    if (dops[j].rt1 == 0 || get_reg_w(regs[j].regmap, dops[j].rt1) < 0)
+      return 0;
+    if (j == h && dops[j].rt1 == dops[j].rs1)
+      return 0;
+  }
+  else if (dops[j].itype == STORE && get_reg(regs[j].regmap, dops[j].rs2) < 0)
+    return 0;
+  return 1;
+}
+
+// can insn j sit between group members (doesn't touch HOST_TEMPREG and
+// doesn't change the base)?
+static int grp_gap_ok(const struct compile_state *st, int h, int j)
+{
+  switch (dops[j].itype) {
+  case IMM16:
+    // andi, slti, sltiu may need a temp for the immediate
+    if (dops[j].opcode != 0x09 && dops[j].opcode < 0x0d)
+      return 0;
+    break;
+  case ALU: case SHIFTIMM: case MOV:
+  case NOP: // also the merged away half of lwl+lwr, swl+swr
+    break;
+  default:
+    return 0;
+  }
+  if (dops[j].bt || dops[j].is_ds || dops[j].may_except)
+    return 0;
+  return dops[j].rt1 != dops[h].rs1 && dops[j].rt2 != dops[h].rs1;
+}
+
+// Find runs of loads/stores using the same base reg, maybe with simple ALU
+// insns in between (see grp_gap_ok()). The first
+// access checks the whole range the run touches and the following ones
+// access memory directly through the host address computed there.
+// If that fails for real, the block is recompiled without groups (see do_grpstub).
+static void grp_analyze(struct compile_state *st)
+{
+  int i;
+  for (i = 0; i < st->slen; i++) {
+    cinfo[i].grp_n = 0;
+    cinfo[i].grp_mem = cinfo[i].grp_addr = 0;
+  }
+  grp_act_head = grp_act_end = -1;
+#ifdef HAVE_GRP
+  if (st->maybe_cache_isolated || st->no_grp)
+    return;
+  int j, n, last;
+  for (i = 0; i < st->slen - 1; i++) {
+    int lo, hi, size = grp_size(dops[i].opcode);
+    if (dops[i].rs1 == 0 || !grp_member_ok(st, i, i))
+      continue;
+    // resuming at the head after a failed check must not break a load delay
+    if (i > 0 && dops[i-1].is_load && dops[i-1].rt1 != 0
+        && (dops[i-1].rt1 == dops[i].rs1 || dops[i-1].rt1 == dops[i].rs2))
+      continue;
+    if (dops[i].is_store && grp_store_needs_smc(st, i))
+      continue;
+    lo = 0; hi = size - 1; last = i;
+    for (j = i + 1; j < st->slen && j - i < 64; j++) {
+      int d = cinfo[j].imm - cinfo[i].imm, stop = 0;
+      if (grp_gap_ok(st, i, j))
+        continue;
+      if (!grp_member_ok(st, i, j))
+        break;
+      last = j;
+      cinfo[j].grp_mem = 1;
+      size = grp_size(dops[j].opcode);
+      if (lo > d) lo = d;
+      if (hi < d + size - 1) hi = d + size - 1;
+      if (dops[j].itype == LOAD && dops[j].rt1 == dops[j].rs1)
+        stop = 1;
+      if (dops[j].is_store && grp_store_needs_smc(st, j))
+        cinfo[j].grp_addr = stop = 1;
+      if (stop)
+        break;
+    }
+    n = last - i + 1;
+    if (n < 2)
+      continue;
+    cinfo[i].grp_n = n;
+    cinfo[i].grp.lo = lo;
+    cinfo[i].grp.hi = hi;
+    i = last;
+  }
+#endif
+}
+
 static int noinline new_recompile_block(u_int addr)
 {
   struct compile_state st;
   u_int pagelimit = 0;
   u_int state_rflags = 0;
+  u_int resume = 0;
   int i;
 
   assem_debug("NOTCOMPILED: addr = %08x -> %p\n", addr, log_addr(out));
@@ -9678,6 +10708,20 @@ static int noinline new_recompile_block(u_int addr)
 
   cycle_multiplier_active = get_cycle_multiplier();
 
+  st.no_grp = 0;
+  if (grp_fails) {
+    struct block_info *fb = grp_failed_block(addr);
+    if (fb != NULL) {
+      st.no_grp = 1;
+      if (fb->grp_resume == addr) {
+        // compile the whole block again, with an entry at addr (see below)
+        resume = addr;
+        st.start = fb->start;
+        fb->grp_resume = 0;
+      }
+    }
+  }
+restart:
   st.source = get_source_start(st.start, &pagelimit);
   if (st.source == NULL) {
     if (addr != hack_addr) {
@@ -9703,8 +10747,18 @@ static int noinline new_recompile_block(u_int addr)
 
   pass1a_disassemble(&st, pagelimit);
   pass1b_bt(&st);
+  if (resume) {
+    if (resume - st.start < st.slen * 4u)
+      dops[(resume - st.start) >> 2].bt = 1; // jump_to_new_pc continues here
+    else {
+      st.start = addr; // the block got shorter?
+      resume = 0;
+      goto restart;
+    }
+  }
 
   int clear_hack_addr = apply_hacks(&st);
+  pass1c_merge_lwlr(&st); // after the hacks, F1 one looks for swl/swr
 
   /* Pass 2 - unneeded, register dependencies */
 
@@ -9713,7 +10767,7 @@ static int noinline new_recompile_block(u_int addr)
 
   /* Pass 3 - Register allocation */
 
-  pass3_register_alloc(&st, addr);
+  pass3_register_alloc(&st);
 
   /* Pass 4 - Cull unused host registers */
 
@@ -9802,6 +10856,7 @@ static int noinline new_recompile_block(u_int addr)
     #endif
   }
 
+  grp_analyze(&st);
   for(i=0;i<st.slen;i++)
   {
     __builtin_prefetch(regs[i+1].regmap);
@@ -9958,6 +11013,12 @@ static int noinline new_recompile_block(u_int addr)
       case ALIGNMENT_STUB:
         do_alignmentstub(&st, i);
         break;
+      case LOADWU_STUB:
+        do_lwlrstub(&st, i);
+        break;
+      case GRPFAIL_STUB:
+        do_grpstub(&st, i);
+        break;
       default:
         assert(0);
     }
@@ -10025,6 +11086,8 @@ static int noinline new_recompile_block(u_int addr)
   struct block_info *block =
     block_info_new(st.start, source_len, st.source, jump_in_count, jump_out_count);
   block->reg_sv_flags = state_rflags;
+  if (st.no_grp)
+    block->flags |= BLOCKF_NO_GRP; // keep it that way when recompiled
 
   int jump_in_i = 0;
   for (i = 0; i < st.slen; i++)
@@ -10034,7 +11097,7 @@ static int noinline new_recompile_block(u_int addr)
       assem_debug("%p (%d) <- %8x\n", log_addr(st.instr_addr[i]), i, st.start + i*4);
       u_int vaddr = st.start + i*4;
 
-      literal_pool(256);
+      literal_pool(128);
       void *entry = out;
       load_regs_entry(i);
       if (entry == out)

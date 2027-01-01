@@ -85,20 +85,9 @@ int renderer_init(void)
   //gpu_unai.config.enableAbbeyHack = gpu_unai_config_ext.abe_hack;
   gpu_unai.inn.ilace_mask = gpu_unai.config.ilace_force;
 
-#if defined(GPU_UNAI_USE_INT_DIV_MULTINV) || (!defined(GPU_UNAI_NO_OLD) && !defined(GPU_UNAI_USE_FLOATMATH))
-  // s_invTable
-  for(int i=1;i<=(1<<TABLE_BITS);++i)
-  {
-    double v = 1.0 / double(i);
-#ifdef GPU_TABLE_10_BITS
-    v *= double(0xffffffff>>1);
-#else
-    v *= double(0x80000000);
-#endif
-    s_invTable[i-1]=s32(v);
-  }
-#endif
+  oldunai_renderer_init();
 
+  polyInitTables();
   SetupLightLUT();
   SetupDitheringConstants();
 
@@ -292,7 +281,9 @@ int renderer_do_cmd_list(u32 *list_, int list_len, uint32_t *ex_regs,
           gpu_unai.Masking | Blending | gpu_unai.PixelMSB;
 
         if (!FastLightingEnabled()) {
-          driver_idx |= Lighting;
+          // like for gt polys, no lighting needed for the neutral color
+          if (Dithering || need_lighting(le32_raw(gpu_unai.PacketBuffer.U4[0])))
+            driver_idx |= Lighting;
         } else {
           if (!((gpu_unai.PacketBuffer.U1[0]>0x5F) && (gpu_unai.PacketBuffer.U1[1]>0x5F) && (gpu_unai.PacketBuffer.U1[2]>0x5F)))
             driver_idx |= Lighting;
@@ -342,7 +333,8 @@ int renderer_do_cmd_list(u32 *list_, int list_len, uint32_t *ex_regs,
           gpu_unai.Masking | Blending | gpu_unai.PixelMSB;
 
         if (!FastLightingEnabled()) {
-          driver_idx |= Lighting;
+          if (dithering || need_lighting(le32_raw(gpu_unai.PacketBuffer.U4[0])))
+            driver_idx |= Lighting;
         } else {
           if (!((gpu_unai.PacketBuffer.U1[0]>0x5F) && (gpu_unai.PacketBuffer.U1[1]>0x5F) && (gpu_unai.PacketBuffer.U1[2]>0x5F)))
             driver_idx |= Lighting;
@@ -677,7 +669,7 @@ breakloop:
 
 void renderer_sync_ecmds(u32 *ecmds_)
 {
-#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
   // the funcs below expect LE
   uint32_t i, ecmds[8];
   for (i = 1; i <= 6; i++)

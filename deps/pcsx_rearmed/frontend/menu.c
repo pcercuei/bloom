@@ -39,6 +39,7 @@
 #include "../libpcsxcore/cdriso.h"
 #include "../libpcsxcore/cheat.h"
 #include "../libpcsxcore/ppf.h"
+#include "../libpcsxcore/sio.h"
 #include "../libpcsxcore/new_dynarec/new_dynarec.h"
 #include "../plugins/dfsound/spu_config.h"
 #include "pcsxr-threads.h"
@@ -464,9 +465,8 @@ static const struct {
 	CE_INTVAL_P(gpu_unai.fast_lighting),
 	CE_INTVAL_P(gpu_unai.blending),
 	CE_INTVAL_P(gpu_neon.allow_interlace),
-	CE_INTVAL_P(gpu_neon.enhancement_enable),
+	CE_INTVAL_PV(gpu_neon.enhancement_enable, 2),
 	CE_INTVAL_P(gpu_neon.enhancement_no_main),
-	CE_INTVAL_PV(gpu_neon.enhancement_tex_adj, 2),
 	CE_INTVAL_P(gpu_peopsgl.bDrawDither),
 	CE_INTVAL_P(gpu_peopsgl.iFilterType),
 	CE_INTVAL_P(gpu_peopsgl.iFrameTexType),
@@ -805,7 +805,7 @@ static void draw_savestate_bg(int slot)
 	char fname[MAXPATHLEN];
 	GPUFreeze_t *gpu;
 	u16 *s, *d;
-	gzFile f;
+	void *f;
 	int ret;
 	u32 tmp;
 
@@ -813,24 +813,24 @@ static void draw_savestate_bg(int slot)
 	if (ret != 0)
 		return;
 
-	f = gzopen(fname, "rb");
+	f = SaveFuncs.open(fname, "rb");
 	if (f == NULL)
 		return;
 
-	if ((ret = (int)gzseek(f, 0x29933d, SEEK_SET)) != 0x29933d) {
+	if ((ret = (int)SaveFuncs.seek(f, 0x29933d, SEEK_SET)) != 0x29933d) {
 		fprintf(stderr, "gzseek failed: %d\n", ret);
-		gzclose(f);
+		SaveFuncs.close(f);
 		return;
 	}
 
 	gpu = malloc(sizeof(*gpu) + 1024*512*2);
 	if (gpu == NULL) {
-		gzclose(f);
+		SaveFuncs.close(f);
 		return;
 	}
 
-	ret = gzread(f, gpu, sizeof(*gpu) + 1024*512*2);
-	gzclose(f);
+	ret = SaveFuncs.read(f, gpu, sizeof(*gpu) + 1024*512*2);
+	SaveFuncs.close(f);
 	if (ret != sizeof(*gpu) + 1024*512*2) {
 		fprintf(stderr, "gzread failed\n");
 		goto out;
@@ -1449,15 +1449,13 @@ static const char h_gpu_neon_enhanced[] =
 	"(not available for high resolution games)";
 static const char h_gpu_neon_enhanced_hack[] =
 	"Speed hack for above option (glitches some games)";
-static const char h_gpu_neon_enhanced_texadj[] =
-	"Solves some Enh. res. texture issues, some perf hit";
 static const char *men_gpu_interlace[] = { "Off", "On", "Auto", NULL };
+static const char *men_gpu_enhancement[] = { "OFF", "Width", "Height", "Both", NULL };
 
 static menu_entry e_menu_plugin_gpu_neon[] =
 {
-	mee_onoff_h   ("Enhanced resolution",        0, pl_rearmed_cbs.gpu_neon.enhancement_enable, 1, h_gpu_neon_enhanced),
+	mee_enum_h    ("Enhanced resolution",        0, pl_rearmed_cbs.gpu_neon.enhancement_enable, men_gpu_enhancement, h_gpu_neon_enhanced),
 	mee_onoff_h   ("Enhanced res. speed hack",   0, pl_rearmed_cbs.gpu_neon.enhancement_no_main, 1, h_gpu_neon_enhanced_hack),
-	mee_onoff_h   ("Enh. res. texture adjust",   0, pl_rearmed_cbs.gpu_neon.enhancement_tex_adj, 1, h_gpu_neon_enhanced_texadj),
 	mee_enum      ("Enable interlace mode",      0, pl_rearmed_cbs.gpu_neon.allow_interlace, men_gpu_interlace),
 	mee_end,
 };
@@ -1624,7 +1622,7 @@ static menu_entry e_menu_plugin_options[] =
 #endif
 	mee_enum      ("GPU dithering",                 0, menu_iopts[2], men_gpu_dithering),
 	mee_enum_h    ("SPU plugin",                    0, spu_plugsel, spu_plugins, h_plugin_spu),
-#ifndef C64X_DSP
+#if defined(USE_ASYNC_SPU) && !defined(C64X_DSP)
 	mee_onoff_h   ("SPU multithreading",            MA_OPT_SPU_THREAD, spu_config.iUseThread, 1, h_sputhr),
 #endif
 	mee_handler   ("Configure selected GPU plugin", menu_loop_pluginsel_options),
@@ -1641,7 +1639,7 @@ static int menu_loop_plugin_options(int id, int keys)
 	menu_iopts[0] = Config.SlowBoot;
 	menu_iopts[1] = pl_rearmed_cbs.thread_rendering + 1;
 	menu_iopts[2] = pl_rearmed_cbs.dithering;
-#ifndef C64X_DSP
+#if defined(USE_ASYNC_SPU) && !defined(C64X_DSP)
 	me_enable(e_menu_plugin_options, MA_OPT_SPU_THREAD, pcsxr_sthread_core_count > 1);
 #endif
 
@@ -2535,6 +2533,7 @@ void menu_loop(void)
 	static int sel = 0;
 
 	menu_leave_emu();
+	McdFlush(1);
 
 	if (config_save_counter == 0) {
 		// assume first run

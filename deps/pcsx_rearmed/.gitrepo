@@ -6,7 +6,7 @@
 [subrepo]
 	remote = https://github.com/notaz/pcsx_rearmed
 	branch = master
-	commit = 7838055e892061f3f5775ff9f6bb3d3d9c7fe742
-	parent = e7e3b6a38c8955f895a89fdc45eb2ec3f22f2fb0
+	commit = 92cc5b7d28417edf308f35103aae86978f546a66
+	parent = c72fde564a09ae7e66789ffd76a96791573cb307
 	method = merge
 	cmdver = 0.4.9

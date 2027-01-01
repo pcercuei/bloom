@@ -101,6 +101,13 @@ SOURCES_C += \
 	     $(LCHDR_ZSTD)/zstddeclib.c
 EXTRA_INCLUDES += $(LCHDR)/include $(LCHDR_LZMA)/include $(LCHDR_ZSTD)
 COREFLAGS += -DHAVE_CHD -DCHDR_SYSTEM_ZLIB
+# see the comment in Makefile
+COREFLAGS += -DWANT_SUBCODE=1
+ifneq (,$(filter $(TARGET_ARCH_ABI),x86_64 arm64-v8a))
+COREFLAGS += -DWANT_RAW_DATA_SECTOR=1 -DVERIFY_BLOCK_CRC=1
+else
+COREFLAGS += -DWANT_RAW_DATA_SECTOR=0 -DVERIFY_BLOCK_CRC=0
+endif
 ifeq ($(TARGET_ARCH_ABI),arm64-v8a)
 SOURCES_ASM += $(LCHDR_LZMA)/Asm/arm64/LzmaDecOpt.S
 COREFLAGS += -DZ7_LZMA_DEC_OPT
@@ -216,6 +223,8 @@ ifeq ($(HAVE_GPU_NEON),1)
   COREFLAGS   += -DNEON_BUILD -DTEXTURE_CACHE_4BPP -DTEXTURE_CACHE_8BPP -DGPU_NEON
   ifeq ($(TARGET_ARCH_ABI),armeabi-v7a)
     SOURCES_ASM += $(NEON_DIR)/psx_gpu/psx_gpu_arm_neon.S
+  else ifeq ($(TARGET_ARCH_ABI),arm64-v8a)
+    SOURCES_ASM += $(NEON_DIR)/psx_gpu/psx_gpu_arm64_neon.S
   else
     COREFLAGS   += -DSIMD_BUILD
     SOURCES_C   += $(NEON_DIR)/psx_gpu/psx_gpu_simd.c
@@ -230,6 +239,11 @@ else ifeq ($(TARGET_ARCH_ABI),armeabi)
 else
   COREFLAGS += -fno-strict-aliasing -DGPU_PEOPS
   SOURCES_C += $(PEOPS_DIR)/gpulib_if.c
+endif
+
+ifneq (,$(filter $(TARGET_ARCH_ABI),armeabi armeabi-v7a))
+  COREFLAGS   += -DMDEC_ARM_ASM
+  SOURCES_ASM += $(CORE_DIR)/mdec_arm.S
 endif
 
 ifeq ($(TARGET_ARCH_ABI),armeabi-v7a)
