@@ -218,6 +218,7 @@ option(WITH_HYBRID_RENDERING "Enable hybrid rendering" ON)
 option(WITH_MAGENTA_BG "Enable magenta background to detect painting issues" OFF)
 option(WITH_CLIPPING "Enable pixel clipping" ON)
 option(WITH_FASTBOOT "Disable BIOS animation" ON)
+option(WITH_PSX_STDOUT "Enable the PSX debug output" OFF)
 
 if (WITH_HYBRID_RENDERING)
 	set(WITH_POLYBUF_SIZE_KB 128 CACHE STRING "Poly buffer size for hybrid rendering, in KiB")

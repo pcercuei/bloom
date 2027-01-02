@@ -24,6 +24,7 @@
 #cmakedefine01 WITH_GDB
 #cmakedefine01 WITH_CACHED_STDIO
 #cmakedefine01 WITH_FASTMEM
+#cmakedefine01 WITH_PSX_STDOUT
 
 #cmakedefine01 WITH_FSAA
 #cmakedefine01 WITH_24BPP

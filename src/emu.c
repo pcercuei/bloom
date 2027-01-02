@@ -69,6 +69,7 @@ static void init_config(void)
 	Config.cycle_multiplier = CYCLE_MULT_DEFAULT;
 	Config.GpuListWalking = -1;
 	Config.FractionalFramerate = -1;
+	Config.PsxStdOut = WITH_PSX_STDOUT;
 
 	strcpy(Config.Mcd1, WITH_MCD1_PATH);
 	strcpy(Config.Mcd2, WITH_MCD2_PATH);
